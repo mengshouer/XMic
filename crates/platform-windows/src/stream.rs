@@ -44,7 +44,13 @@ const EVENT_WAIT_MS: u32 = 100;
 /// Packet timestamps beyond this age are treated as driver noise rather than real latency.
 const MAX_CAPTURE_PACKET_LAG_100NS: u64 = 5_000_000;
 const MAX_TIMELINE_DRIFT_100NS: u64 = 500_000;
-const KEEPALIVE_BUFFER_DURATION_100NS: i64 = 1_000_000;
+/// Missing audio between two consecutive packets below this threshold is normal timestamp jitter;
+/// anything larger means the driver dropped frames without telling us.
+const MAX_PACKET_GAP_100NS: u64 = 200_000;
+/// The keepalive stream is only refilled from the source worker loop, which may block for
+/// `EVENT_WAIT_MS` while loopback is idle. A buffer of several loop iterations keeps the render
+/// client from underrunning (and the endpoint from going idle again) between refills.
+const KEEPALIVE_BUFFER_DURATION_100NS: i64 = 5_000_000;
 
 #[derive(Debug, Clone)]
 pub struct DuplexSourceRequest {
@@ -65,6 +71,7 @@ pub struct SourceStreamInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceCountersSnapshot {
+    pub render_keepalive_started: bool,
     pub render_blocks: u64,
     pub capture_blocks: u64,
     pub render_overflows: u64,
@@ -84,6 +91,7 @@ pub struct SourceCountersSnapshot {
 impl Default for SourceCountersSnapshot {
     fn default() -> Self {
         Self {
+            render_keepalive_started: false,
             render_blocks: 0,
             capture_blocks: 0,
             render_overflows: 0,
@@ -111,6 +119,7 @@ impl SourceCountersSnapshot {
 }
 
 struct SourceCounters {
+    render_keepalive_started: AtomicBool,
     render_blocks: AtomicU64,
     capture_blocks: AtomicU64,
     render_overflows: AtomicU64,
@@ -128,6 +137,7 @@ struct SourceCounters {
 impl Default for SourceCounters {
     fn default() -> Self {
         Self {
+            render_keepalive_started: AtomicBool::new(false),
             render_blocks: AtomicU64::new(0),
             capture_blocks: AtomicU64::new(0),
             render_overflows: AtomicU64::new(0),
@@ -147,6 +157,7 @@ impl Default for SourceCounters {
 impl SourceCounters {
     fn snapshot(&self) -> SourceCountersSnapshot {
         SourceCountersSnapshot {
+            render_keepalive_started: self.render_keepalive_started.load(Ordering::Relaxed),
             render_blocks: self.render_blocks.load(Ordering::Relaxed),
             capture_blocks: self.capture_blocks.load(Ordering::Relaxed),
             render_overflows: self.render_overflows.load(Ordering::Relaxed),
@@ -169,6 +180,10 @@ impl SourceCounters {
             .store(smoothed_sample(previous, sample_100ns), Ordering::Relaxed);
     }
 
+    fn mark_render_keepalive_started(&self) {
+        self.render_keepalive_started.store(true, Ordering::Release);
+    }
+
     fn observe_drift_ppm(&self, is_render: bool, drift_ppm: Option<f64>) {
         let bits = drift_ppm
             .map(|value| (value as f32).to_bits())
@@ -184,6 +199,18 @@ impl SourceCounters {
 fn decode_optional_f32(bits: u32) -> Option<f32> {
     let value = f32::from_bits(bits);
     value.is_finite().then_some(value)
+}
+
+fn packet_gap_is_missing_audio(
+    previous_qpc_100ns: u64,
+    previous_duration_100ns: u64,
+    current_qpc_100ns: u64,
+) -> bool {
+    previous_qpc_100ns != 0
+        && current_qpc_100ns
+            > previous_qpc_100ns
+                .saturating_add(previous_duration_100ns)
+                .saturating_add(MAX_PACKET_GAP_100NS)
 }
 
 pub struct DuplexSourceStream {
@@ -573,6 +600,10 @@ struct PreparedSource {
     received_packet: bool,
     idle_since_last_packet: bool,
     synthetic_device_frames: u64,
+    last_packet_qpc_position_100ns: u64,
+    last_packet_duration_100ns: u64,
+    timestamp_gap_unknown: bool,
+    last_timestamp_error: bool,
 }
 
 /// Keeps the Windows audio engine pumping loopback packets at a steady hardware clock rate even when
@@ -609,8 +640,8 @@ impl SilentRenderKeepalive {
         }
     }
 
-    fn start(&self) {
-        let _ = unsafe { self.client.Start() };
+    fn start(&self) -> bool {
+        unsafe { self.client.Start().is_ok() }
     }
 
     fn stop(&self) {
@@ -757,13 +788,19 @@ fn prepare_source(
         received_packet: false,
         idle_since_last_packet: false,
         synthetic_device_frames: 0,
+        last_packet_qpc_position_100ns: 0,
+        last_packet_duration_100ns: 0,
+        timestamp_gap_unknown: false,
+        last_timestamp_error: false,
     })
 }
 
 fn run_source(mut prepared: PreparedSource, stop: &AtomicBool) -> Result<(), PlatformError> {
     let _mmcss = MmcssRegistration::register()?;
     if let Some(keepalive) = &prepared.keepalive {
-        keepalive.start();
+        if keepalive.start() {
+            prepared.counters.mark_render_keepalive_started();
+        }
     }
     if let Err(error) = unsafe {
         prepared
@@ -860,14 +897,8 @@ fn drain_source_packets(prepared: &mut PreparedSource) -> Result<(), PlatformErr
                 )
                 .map_err(|error| operation_error("acquire streaming WASAPI packet", error))?;
         }
-        let packet_result = process_source_packet(
-            prepared,
-            source,
-            frame_count as usize,
-            flags,
-            device_position,
-            qpc_position,
-        );
+        let packet_result =
+            process_source_packet(prepared, source, frame_count as usize, flags, qpc_position);
         let release_result = unsafe {
             prepared
                 .capture_client
@@ -884,7 +915,6 @@ fn process_source_packet(
     source: *mut u8,
     frame_count: usize,
     flags: u32,
-    device_position: u64,
     qpc_position: u64,
 ) -> Result<(), PlatformError> {
     if frame_count > prepared.endpoint_buffer_frames {
@@ -925,15 +955,34 @@ fn process_source_packet(
     let is_first_packet = !prepared.received_packet;
     let is_render_idle_resume =
         matches!(prepared.producer, FrameProducer::Render(_)) && prepared.idle_since_last_packet;
-    if is_first_packet && device_position != 0 {
-        prepared.synthetic_device_frames = device_position;
-    }
-    let effective_device_position = if device_position >= prepared.synthetic_device_frames {
-        prepared.synthetic_device_frames = device_position;
-        device_position
+    let packet_duration_100ns = if prepared.format.sample_rate_hz == 0 {
+        0
     } else {
-        prepared.synthetic_device_frames
+        frame_count as u64 * 10_000_000 / u64::from(prepared.format.sample_rate_hz)
     };
+    // Consecutive packets tile the device timeline without gaps. Anything the driver silently
+    // dropped shows up as a hole between the previous packet's end and this packet's start, even
+    // when the driver never sets AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.
+    let timestamp_error_event = timestamp_error && !prepared.last_timestamp_error;
+    prepared.last_timestamp_error = timestamp_error;
+    let valid_timestamp = !timestamp_error && qpc_position != 0;
+    let packet_gap_discontinuity = prepared.received_packet
+        && valid_timestamp
+        && !prepared.timestamp_gap_unknown
+        && packet_gap_is_missing_audio(
+            prepared.last_packet_qpc_position_100ns,
+            prepared.last_packet_duration_100ns,
+            qpc_position,
+        );
+    if valid_timestamp {
+        prepared.last_packet_qpc_position_100ns = qpc_position;
+        prepared.last_packet_duration_100ns = packet_duration_100ns;
+        prepared.timestamp_gap_unknown = false;
+    } else {
+        // Do not infer a drop across a packet whose timestamp is explicitly invalid or absent.
+        prepared.timestamp_gap_unknown = true;
+    }
+    let effective_device_position = prepared.synthetic_device_frames;
     prepared.synthetic_device_frames = prepared
         .synthetic_device_frames
         .saturating_add(frame_count as u64);
@@ -951,12 +1000,20 @@ fn process_source_packet(
         .map_err(|error| PlatformError::Operation(format!("observe source clock: {error}")))?;
     if clock_update == ClockUpdate::Reanchored {
         prepared.timeline.reset();
-        if raw_discontinuity && !is_first_packet && !is_render_idle_resume {
-            prepared
-                .counters
-                .data_discontinuities
-                .fetch_add(1, Ordering::Relaxed);
-        }
+    }
+    // Count what the user can actually lose: a hole in the device timeline, or a driver-reported
+    // discontinuity that also moved the clock anchor. A driver that sets the flag on every healthy
+    // packet (some loopback drivers do) therefore stays out of the counter.
+    if !is_first_packet
+        && !is_render_idle_resume
+        && (timestamp_error_event
+            || packet_gap_discontinuity
+            || (raw_discontinuity && clock_update == ClockUpdate::Reanchored))
+    {
+        prepared
+            .counters
+            .data_discontinuities
+            .fetch_add(1, Ordering::Relaxed);
     }
     prepared.counters.observe_drift_ppm(
         matches!(prepared.producer, FrameProducer::Render(_)),
@@ -1198,5 +1255,30 @@ mod tests {
         let timestamp = timeline.next_timestamp();
         assert_eq!(timestamp.device_position_frames, 48_240);
         assert_eq!(timestamp.qpc_position_100ns, 53_050_000);
+    }
+
+    #[test]
+    fn contiguous_packets_are_not_mistaken_for_missing_audio() {
+        let block = 100_000u64;
+        let base = 10_000_000u64;
+
+        // 10 ms packets tile the timeline exactly.
+        assert!(!packet_gap_is_missing_audio(base, block, base + block));
+        // 40 ms packets also tile it; the previous packet is simply four blocks long.
+        assert!(!packet_gap_is_missing_audio(
+            base,
+            4 * block,
+            base + 4 * block
+        ));
+        // Driver jitter around the boundary stays inside the tolerance.
+        assert!(!packet_gap_is_missing_audio(
+            base,
+            block,
+            base + block + 50_000
+        ));
+        // A 100 ms Bluetooth drop leaves a 70 ms hole after subtracting the 20 ms tolerance.
+        assert!(packet_gap_is_missing_audio(base, block, base + 10 * block));
+        // The first packet has no predecessor to compare against.
+        assert!(!packet_gap_is_missing_audio(0, 0, base));
     }
 }

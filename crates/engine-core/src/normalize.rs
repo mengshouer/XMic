@@ -248,6 +248,14 @@ impl AdaptiveNormalizer {
             );
             return Ok(ClockUpdate::Reanchored);
         }
+        // A short measurement window still looks like thousands of ppm of drift when the driver
+        // jitters its packet timestamps. Only crystal drift is physically possible, so bound the
+        // sample before it reaches the smoothed estimate; the applied ratio is clamped the same way.
+        let nominal_rate = f64::from(self.nominal_input_rate_hz);
+        let measured_rate = measured_rate.clamp(
+            nominal_rate / MAX_CLOCK_DRIFT_RATIO,
+            nominal_rate * MAX_CLOCK_DRIFT_RATIO,
+        );
         let smoothed_rate = match self.smoothed_input_rate_hz {
             Some(current) => current * 0.8 + measured_rate * 0.2,
             None => measured_rate,

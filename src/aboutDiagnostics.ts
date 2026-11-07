@@ -159,6 +159,7 @@ export interface DebugTimelineSample {
   state: EngineState;
   output: EngineOutput;
   reasonCode: PrimaryReasonCode | null;
+  aecEnabled: boolean;
   renderPeakDbfs: number | null;
   inputPeakDbfs: number | null;
   aecOutputPeakDbfs: number | null;
@@ -211,8 +212,10 @@ export interface DebugTraceState {
 export type DebugFindingCode =
   | "noRenderSignal"
   | "aecLowAttenuation"
+  | "referenceLag"
   | "delayResets"
   | "discontinuities"
+  | "insufficientData"
   | "healthy";
 
 export function createDebugTraceState(enabled = false): DebugTraceState {
@@ -243,6 +246,7 @@ export function recordDebugSnapshot(
     state: engine.state,
     output: engine.output,
     reasonCode,
+    aecEnabled: engine.settings.dsp.aec.enabled,
     renderPeakDbfs: metrics.renderPeakDbfs ?? null,
     inputPeakDbfs: metrics.inputPeakDbfs ?? null,
     aecOutputPeakDbfs: metrics.aecOutputPeakDbfs ?? null,
@@ -353,20 +357,24 @@ export function evaluateDebugFindings(
   if (samples.length < 3) return [];
   const findings: DebugFindingCode[] = [];
   const activeSamples = samples.filter(
-    (sample) => sample.state === "processing" || sample.state === "degraded",
+    (sample) => sample.state === "processing",
   );
+  if (activeSamples.length < 3) {
+    return ["insufficientData"];
+  }
   const micActiveSamples = activeSamples.filter(
     (sample) => sample.inputPeakDbfs != null && sample.inputPeakDbfs > -50,
   );
-  const renderHeardSamples = activeSamples.filter(
+  const aecSamples = activeSamples.filter((sample) => sample.aecEnabled);
+  const renderHeardSamples = aecSamples.filter(
     (sample) => sample.renderPeakDbfs != null && sample.renderPeakDbfs > -80,
   );
 
-  if (micActiveSamples.length >= 3 && renderHeardSamples.length === 0) {
+  if (aecSamples.length >= 3 && micActiveSamples.length >= 3 && renderHeardSamples.length === 0) {
     findings.push("noRenderSignal");
   }
 
-  const bothActiveSamples = activeSamples.filter(
+  const bothActiveSamples = aecSamples.filter(
     (sample) =>
       sample.state === "processing" &&
       sample.renderPeakDbfs != null &&
@@ -385,7 +393,15 @@ export function evaluateDebugFindings(
     const maxErle = Math.max(
       ...bothActiveSamples.map((sample) => sample.erleDb ?? 0),
     );
-    if (avgReductionDb < 1.5 && maxErle < 2.0) {
+    const nonCausalReferenceLag = bothActiveSamples.every(
+      (sample) =>
+        sample.aecEstimatedDelayMs === 0 &&
+        (sample.rawSkewMs ?? 0) > 20 &&
+        sample.renderQueueBlocks > sample.captureQueueBlocks + 2,
+    );
+    if (nonCausalReferenceLag) {
+      findings.push("referenceLag");
+    } else if (avgReductionDb < 1.5 && maxErle < 2.0) {
       findings.push("aecLowAttenuation");
     }
   }
@@ -399,7 +415,7 @@ export function evaluateDebugFindings(
     findings.push("discontinuities");
   }
 
-  if (findings.length === 0 && activeSamples.length >= 3) {
+  if (findings.length === 0) {
     findings.push("healthy");
   }
   return findings;
@@ -548,9 +564,14 @@ export function buildRedactedApplicationDiagnostics(
 
   if (debugTrace && (debugTrace.samples.length > 0 || debugTrace.events.length > 0)) {
     const findings = evaluateDebugFindings(debugTrace.samples);
+    const traceDurationSec =
+      debugTrace.samples.length > 1
+        ? debugTrace.samples[debugTrace.samples.length - 1].elapsedSec -
+          debugTrace.samples[0].elapsedSec
+        : 0;
     lines.push(
       "",
-      `--- Debug Trace (${debugTrace.samples.length}s captured, ${debugTrace.events.length} events, findings=${findings.join(",") || "insufficientData"}) ---`,
+      `--- Debug Trace (${debugTrace.samples.length} samples, ${traceDurationSec}s span, ${debugTrace.events.length} events, findings=${findings.join(",") || "insufficientData"}) ---`,
     );
     if (debugTrace.events.length > 0) {
       lines.push("Events:");
@@ -560,16 +581,17 @@ export function buildRedactedApplicationDiagnostics(
     }
     if (debugTrace.samples.length > 0) {
       lines.push(
-        "Timeline (t | state/out | render/in/aec/out dBFS | host/skew/aec ms | erl/erle/resEcho | vad/gate/guard | rQ/cQ):",
+        "Timeline (t | state/out | render/in/aec/out dBFS | host/skew/jitter/aec ms | erl/erle/resEcho | VAD/speech/gate/guard | drift R/C ppm | rQ/cQ):",
       );
       for (const sample of debugTrace.samples) {
         const stateTag = `${sample.state}/${sample.output}${sample.reasonCode ? `(${sample.reasonCode})` : ""}`;
         const levels = `${formatOptNumber(sample.renderPeakDbfs, "", 1)}/${formatOptNumber(sample.inputPeakDbfs, "", 1)}/${formatOptNumber(sample.aecOutputPeakDbfs, "", 1)}/${formatOptNumber(sample.outputPeakDbfs, "", 1)}`;
-        const delays = `${formatOptNumber(sample.hostDelayMs, "", 0)}/${formatOptNumber(sample.rawSkewMs, "", 1)}/${formatOptNumber(sample.aecEstimatedDelayMs, "", 0)}`;
+        const delays = `${formatOptNumber(sample.hostDelayMs, "", 0)}/${formatOptNumber(sample.rawSkewMs, "", 1)}/${formatOptNumber(sample.jitterMs, "", 1)}/${formatOptNumber(sample.aecEstimatedDelayMs, "", 0)}`;
         const echo = `${formatOptNumber(sample.erlDb, "", 1)}/${formatOptNumber(sample.erleDb, "", 1)}/${formatOptNumber(sample.residualEchoLikelihood, "", 2)}`;
-        const gate = `${formatOptNumber(sample.vadProbability, "", 2)}/${sample.vadGateOpen == null ? "-" : sample.vadGateOpen ? "open" : "closed"}/${sample.echoGuardActive == null ? "-" : sample.echoGuardActive ? "guard" : "idle"}`;
+        const gate = `${formatOptNumber(sample.vadProbability, "", 2)}/${sample.speechVadActive == null ? "-" : sample.speechVadActive ? "speech" : "noise"}/${sample.vadGateOpen == null ? "-" : sample.vadGateOpen ? "open" : "closed"}/${sample.echoGuardActive == null ? "-" : sample.echoGuardActive ? "guard" : "idle"}`;
+        const drift = `${formatOptNumber(sample.renderDriftPpm, "", 1)}/${formatOptNumber(sample.captureDriftPpm, "", 1)}`;
         lines.push(
-          `  +${String(sample.elapsedSec).padStart(3, " ")}s | ${stateTag} | ${levels} | ${delays} | ${echo} | ${gate} | ${sample.renderQueueBlocks}/${sample.captureQueueBlocks}`,
+          `  +${String(sample.elapsedSec).padStart(3, " ")}s | ${stateTag} | ${levels} | ${delays} | ${echo} | ${gate} | ${drift} | ${sample.renderQueueBlocks}/${sample.captureQueueBlocks}`,
         );
       }
     }

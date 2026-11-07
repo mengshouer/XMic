@@ -25,6 +25,7 @@ Download the latest Windows x64 installer, standalone executable, or portable ar
 - Keeps the virtual output inactive while the main switch is Off. A temporary capture-only probe can send one notification per app run after sustained speech is detected; it never forwards microphone audio.
 - Supports background operation from the system tray. DSP controls edit a shared draft and are applied together through one fallback-backed Apply action; Current active route always shows applied settings and actual endpoints, explicitly identifying a resolved default microphone.
 - Provides a responsive Bento workspace with System, Light, and Dark appearance themes, a persistent sidebar live I/O level meter, grouped AEC3 runtime diagnostics, and one-click redacted diagnostics in the About view.
+- Offers a zero-audio Debug trace in the About view that records per-second render, raw microphone, post-AEC3, and final output peaks together with stream formats, clock drift, queue depth, dropout events, and automatic findings.
 - Supports launch at sign-in and optional automatic processing after startup.
 - Pauses processing and releases audio devices while Windows is locked, disconnected, or sleeping, then automatically recovers the preserved desired state after the session returns.
 - Processes all audio locally and requires no network connection at runtime.

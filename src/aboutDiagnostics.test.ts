@@ -301,6 +301,27 @@ describe("buildRedactedApplicationDiagnostics", () => {
     ).toContain("Limiter=gain=+10dB,-1dBFS/50ms");
   });
 
+  it("does not call an off-only trace healthy", () => {
+    let trace = createDebugTraceState(true);
+    const offEngine = {
+      ...engineFixture,
+      state: "off" as const,
+      output: "inactive" as const,
+      primaryReason: null,
+      metrics: {
+        ...engineFixture.metrics,
+        processedBlocks: 0,
+        inputPeakDbfs: null,
+        renderPeakDbfs: null,
+        aecOutputPeakDbfs: null,
+      },
+    };
+    trace = recordDebugSnapshot(trace, offEngine, 1000);
+    trace = recordDebugSnapshot(trace, offEngine, 2000);
+    trace = recordDebugSnapshot(trace, offEngine, 3000);
+    expect(evaluateDebugFindings(trace.samples)).toEqual(["insufficientData"]);
+  });
+
   it("records debug timeline samples, flags missing render signal, and appends redacted trace", () => {
     let trace = createDebugTraceState(true);
     const silentRenderEngine: EngineDiagnosticSnapshot = {
@@ -353,7 +374,7 @@ describe("buildRedactedApplicationDiagnostics", () => {
     expect(text).toContain(
       "Stream format & clock: render=48000Hz/2ch(keepalive=on, drift=-1.5ppm, q=0, timeouts=0), capture=48000Hz/1ch(drift=2.0ppm, q=0, timeouts=0)",
     );
-    expect(text).toContain("--- Debug Trace (3s captured");
+    expect(text).toContain("--- Debug Trace (3 samples, 2s span");
     expect(text).toContain("findings=noRenderSignal");
   });
 });

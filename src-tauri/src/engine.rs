@@ -55,8 +55,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const AEC_CONVERGENCE_TIME: Duration = Duration::from_secs(2);
 const STATUS_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const ECHO_PATH_RESET_MIN_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_RENDER_LEAD_BLOCKS: usize = 8;
-const TARGET_RENDER_LEAD_BLOCKS: usize = 2;
 const QPC_UNITS_PER_MILLISECOND: f32 = 10_000.0;
 
 pub struct RealtimeEngineController {
@@ -1194,7 +1192,9 @@ impl AudioSource {
                 metrics.render_channels = Some(info.render_format.channels);
                 metrics.capture_sample_rate_hz = Some(info.capture_format.sample_rate_hz);
                 metrics.capture_channels = Some(info.capture_format.channels);
-                metrics.render_keepalive_active = Some(info.render_keepalive_active);
+                metrics.render_keepalive_active = Some(
+                    info.render_keepalive_active && source.counters().render_keepalive_started,
+                );
             }
             Self::Capture(source) => {
                 let info = source.info();
@@ -1517,7 +1517,6 @@ impl RealtimeSession {
             }
 
             window.observe_backlog(self.source.capture_queue_blocks());
-            window.observe_render_backlog(self.source.render_queue_blocks());
             let Some(capture) = self.source.pop_capture() else {
                 thread::park_timeout(Duration::from_millis(20));
                 continue;
@@ -1533,24 +1532,7 @@ impl RealtimeSession {
             if self.aec_enabled {
                 let render_sample_count = DSP_SAMPLES_PER_FRAME * self.source.render_channels();
                 let mut latest_render_qpc_position_100ns = None;
-                let capture_queued = self.source.capture_queue_blocks();
-                if self
-                    .source
-                    .render_queue_blocks()
-                    .saturating_sub(capture_queued)
-                    > MAX_RENDER_LEAD_BLOCKS
-                {
-                    while self
-                        .source
-                        .render_queue_blocks()
-                        .saturating_sub(capture_queued)
-                        > TARGET_RENDER_LEAD_BLOCKS
-                    {
-                        if self.source.pop_render().is_none() {
-                            break;
-                        }
-                    }
-                }
+                window.observe_render_backlog(self.source.render_queue_blocks());
                 if let Some(render) = self.source.pop_render() {
                     interleave_render(&render, &mut interleaved_render);
                     latest_render_qpc_position_100ns = Some(render.timestamp.qpc_position_100ns);
@@ -1623,6 +1605,7 @@ impl RealtimeSession {
             metrics.limiter_limited_samples = metrics
                 .limiter_limited_samples
                 .saturating_add(u64::try_from(frame_metrics.limited_samples).unwrap_or(u64::MAX));
+            window.observe_vad_probability(frame_metrics.vad_probability);
             metrics.vad_probability = Some(frame_metrics.vad_probability);
             metrics.speech_vad_active = frame_metrics.speech_vad_active;
             metrics.vad_gate_open = Some(frame_metrics.gate_open);
@@ -1750,6 +1733,9 @@ impl RealtimeSession {
         metrics.input_peak_dbfs = window.take_input_peak();
         metrics.aec_output_peak_dbfs = window.take_aec_output_peak();
         metrics.output_peak_dbfs = window.take_output_peak();
+        if let Some(vad_probability) = window.take_vad_probability() {
+            metrics.vad_probability = Some(vad_probability);
+        }
         apply_processing_time_metrics(metrics, &self.processing_histogram, counter_baseline);
         if self.aec_enabled {
             match self.processor.aec_metrics() {
@@ -2488,6 +2474,7 @@ struct StatusWindow {
     input_peak_dbfs: Option<f32>,
     aec_output_peak_dbfs: Option<f32>,
     output_peak_dbfs: Option<f32>,
+    vad_probability: Option<f32>,
     render_backlog_blocks: usize,
     backlog_blocks: usize,
 }
@@ -2500,6 +2487,7 @@ impl StatusWindow {
             input_peak_dbfs: None,
             aec_output_peak_dbfs: None,
             output_peak_dbfs: None,
+            vad_probability: None,
             render_backlog_blocks: 0,
             backlog_blocks: 0,
         }
@@ -2519,6 +2507,10 @@ impl StatusWindow {
 
     fn observe_output_peak(&mut self, peak_dbfs: f32) {
         self.output_peak_dbfs = max_level(self.output_peak_dbfs, peak_dbfs);
+    }
+
+    fn observe_vad_probability(&mut self, probability: f32) {
+        self.vad_probability = max_level(self.vad_probability, probability);
     }
 
     fn observe_render_backlog(&mut self, blocks: usize) {
@@ -2551,6 +2543,10 @@ impl StatusWindow {
 
     fn take_output_peak(&mut self) -> Option<f32> {
         self.output_peak_dbfs.take()
+    }
+
+    fn take_vad_probability(&mut self) -> Option<f32> {
+        self.vad_probability.take()
     }
 
     fn take_render_backlog_blocks(&mut self) -> usize {

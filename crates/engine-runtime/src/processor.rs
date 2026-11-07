@@ -639,6 +639,7 @@ mod tests {
         let mut render_history = Vec::with_capacity(total_frames);
         let mut raw_tail_energy = 0.0f64;
         let mut processed_tail_energy = 0.0f64;
+        let mut reference_energy = 0.0f64;
 
         for frame_index in 0..total_frames {
             // Far-end speaks in bursts (frames 0..150 and 180..280) and is silent in between/after.
@@ -649,11 +650,13 @@ mod tests {
                     let global_sample = (frame_index * DSP_SAMPLES_PER_FRAME + sample_idx) as u64;
                     // Deterministic broadband speech-like excitation so AEC3's matched-filter delay
                     // estimator and subband adaptive filter have full-band spectral content.
-                    let noise = ((global_sample
+                    let noise = (((global_sample
                         .wrapping_mul(6364136223846793005)
                         .wrapping_add(1442695040888963407)
-                        >> 33) as i32 as f32)
-                        / (i32::MAX as f32);
+                        >> 33) as f32
+                        / i32::MAX as f32)
+                        * 2.0)
+                        - 1.0;
                     let envelope = 0.5
                         + 0.4
                             * ((global_sample as f32 / 48_000.0) * 6.0 * std::f32::consts::TAU)
@@ -680,6 +683,10 @@ mod tests {
             processor
                 .process_capture(&capture_frame, &mut output, 0)
                 .unwrap();
+            reference_energy += render_frame
+                .iter()
+                .map(|&sample| f64::from(sample) * f64::from(sample))
+                .sum::<f64>();
 
             if (220..285).contains(&frame_index) {
                 raw_tail_energy += capture_frame
@@ -694,8 +701,61 @@ mod tests {
         }
 
         assert!(
+            reference_energy > 1.0,
+            "render reference must contain useful energy"
+        );
+        assert!(
             processed_tail_energy < raw_tail_energy * 0.05,
             "expected >13 dB echo attenuation across active speech and pause tail (raw={raw_tail_energy}, processed={processed_tail_energy})"
+        );
+    }
+
+    #[test]
+    fn missing_render_reference_does_not_pass_the_aec_regression_threshold() {
+        let native_library = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("artifacts")
+            .join("webrtc")
+            .join("win-x64")
+            .join("xmic_webrtc_dsp.dll");
+        if !native_library.is_file() {
+            return;
+        }
+        let mut settings = DspSettings::default();
+        settings.rnnoise.enabled = false;
+        settings.agc2.enabled = false;
+        settings.vad_gate.enabled = false;
+        let mut processor = DspProcessor::load(&native_library, 1, &settings).unwrap();
+        let silence = [0.0f32; DSP_SAMPLES_PER_FRAME];
+        let mut output = [0.0f32; DSP_SAMPLES_PER_FRAME];
+        let mut raw_energy = 0.0f64;
+        let mut processed_energy = 0.0f64;
+        for frame_index in 0..300usize {
+            let mut capture = [0.0f32; DSP_SAMPLES_PER_FRAME];
+            if frame_index >= 5 {
+                for (index, sample) in capture.iter_mut().enumerate() {
+                    let t = (frame_index * DSP_SAMPLES_PER_FRAME + index) as f32;
+                    *sample = (t * 0.011).sin() * 0.15;
+                }
+            }
+            processor.process_render(&silence).unwrap();
+            processor.process_capture(&capture, &mut output, 0).unwrap();
+            if (220..285).contains(&frame_index) {
+                raw_energy += capture
+                    .iter()
+                    .map(|&sample| f64::from(sample) * f64::from(sample))
+                    .sum::<f64>();
+                processed_energy += output
+                    .iter()
+                    .map(|&sample| f64::from(sample) * f64::from(sample))
+                    .sum::<f64>();
+            }
+        }
+        assert!(raw_energy > 0.0);
+        assert!(
+            processed_energy >= raw_energy * 0.05,
+            "missing render reference unexpectedly passed the AEC attenuation threshold (raw={raw_energy}, processed={processed_energy})"
         );
     }
 }
