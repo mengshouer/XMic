@@ -1494,10 +1494,12 @@ mod tests {
             include_str!("../../Cargo.toml")
                 .contains(&format!("gpui = {{ version = \"={version}\""))
         );
-        assert!(
-            include_str!("../../../../Cargo.lock")
-                .contains(&format!("name = \"gpui\"\nversion = \"{version}\""))
-        );
+        let lock_lines = include_str!("../../../../Cargo.lock")
+            .lines()
+            .collect::<Vec<_>>();
+        assert!(lock_lines.windows(2).any(|package| {
+            package[0] == "name = \"gpui\"" && package[1] == format!("version = \"{version}\"")
+        }));
     }
 
     #[test]
