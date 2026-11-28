@@ -2138,7 +2138,7 @@ impl Workspace {
                 )
                 .h(px(18.))
                 .flex_1()
-                .min_w(px(100.))
+                .min_w_0()
                 .child(
                     canvas(
                         move |bounds, _, _| {
