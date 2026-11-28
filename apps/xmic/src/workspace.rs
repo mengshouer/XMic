@@ -305,31 +305,34 @@ fn processing_grouped(value: u64) -> String {
         .collect()
 }
 
-fn format_numeric_value(value: f64, step: f64) -> String {
-    let decimals = step
-        .to_string()
-        .split_once('.')
-        .map(|(_, fraction)| fraction.len())
-        .unwrap_or(0)
-        .min(6);
-    let mut text = match decimals {
-        0 => format!("{value:.0}"),
-        1 => format!("{value:.1}"),
-        2 => format!("{value:.2}"),
-        3 => format!("{value:.3}"),
-        4 => format!("{value:.4}"),
-        5 => format!("{value:.5}"),
-        _ => format!("{value:.6}"),
-    };
-    if let Some(dot) = text.find('.') {
-        while text.ends_with('0') {
-            text.pop();
-        }
-        if text.len() == dot + 1 {
-            text.pop();
-        }
+fn format_numeric_value(value: f64) -> String {
+    if value == 0. {
+        "0".into()
+    } else {
+        value.to_string()
     }
-    if text == "-0" { "0".into() } else { text }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SliderDragUpdate {
+    Idle,
+    Continue,
+    Ended,
+}
+
+fn slider_drag_update<T>(dragging: &mut Option<T>, event: &MouseMoveEvent) -> SliderDragUpdate {
+    if dragging.is_none() {
+        SliderDragUpdate::Idle
+    } else if event.dragging() {
+        SliderDragUpdate::Continue
+    } else {
+        dragging.take();
+        SliderDragUpdate::Ended
+    }
+}
+
+fn stop_slider_drag<T>(dragging: &mut Option<T>) -> bool {
+    dragging.take().is_some()
 }
 
 fn estimated_processing_latency_ms(settings: &EngineSettings) -> u32 {
@@ -1190,15 +1193,9 @@ impl Workspace {
                     .find(|s| s.path == path)
                     .map(|s| s.display_value(raw))
                     .unwrap_or(raw);
-                let step = self
-                    .numbers
-                    .iter()
-                    .find(|s| s.path == path)
-                    .map(|s| s.step)
-                    .unwrap_or(1.);
                 self.editing = Some(NumericEdit::new(
                     path.clone(),
-                    format_numeric_value(displayed, step),
+                    format_numeric_value(displayed),
                 ));
                 if let Some(focus) = self
                     .focuses
@@ -2092,7 +2089,7 @@ impl Workspace {
             .as_ref()
             .filter(|edit| edit.path == spec.path)
             .map(|edit| edit.text.clone())
-            .unwrap_or_else(|| format_numeric_value(spec.display_value(value), spec.step));
+            .unwrap_or_else(|| format_numeric_value(spec.display_value(value)));
         let label_text = self.tr(&spec.label);
         let cjk_caption_width = label_width
             .filter(|width| {
@@ -4252,17 +4249,23 @@ impl Render for Workspace {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
-                if s.dragging.is_some() {
-                    s.drag_slider(event.position.x);
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(cx.listener(
+                |s, event: &MouseMoveEvent, _, cx| match slider_drag_update(&mut s.dragging, event)
+                {
+                    SliderDragUpdate::Continue => {
+                        s.drag_slider(event.position.x);
+                        cx.notify();
+                    }
+                    SliderDragUpdate::Ended => cx.notify(),
+                    SliderDragUpdate::Idle => {}
+                },
+            ))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
-                    s.dragging = None;
-                    cx.notify();
+                    if stop_slider_drag(&mut s.dragging) {
+                        cx.notify();
+                    }
                 }),
             )
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
@@ -4681,7 +4684,13 @@ impl Render for Workspace {
                                     s.drag_notice_selection(event.position, window);
                                 let stopped = s.stop_numeric_selection();
                                 let notice_stopped = s.notice_selection.stop();
-                                if stopped || notice_stopped || changed || notice_changed {
+                                let slider_stopped = stop_slider_drag(&mut s.dragging);
+                                if stopped
+                                    || notice_stopped
+                                    || slider_stopped
+                                    || changed
+                                    || notice_changed
+                                {
                                     cx.notify();
                                 }
                             });
@@ -4700,6 +4709,49 @@ impl Render for Workspace {
             )
             .with_priority(100),
         )
+    }
+}
+
+#[cfg(test)]
+mod numeric_and_slider_regression_tests {
+    use super::{SliderDragUpdate, format_numeric_value, slider_drag_update, stop_slider_drag};
+    use gpui::{MouseButton, MouseMoveEvent};
+
+    #[test]
+    fn numeric_text_preserves_fractional_settings_beyond_the_nudge_step() {
+        let text = format_numeric_value(1.25);
+        assert_eq!(text, "1.25");
+        assert_eq!(text.parse::<f64>().unwrap(), 1.25);
+        assert_eq!(format_numeric_value(-0.), "0");
+    }
+
+    #[test]
+    fn slider_drag_ends_on_unpressed_move_and_mouse_up() {
+        let mut dragging = Some(());
+        let held_left = MouseMoveEvent {
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            slider_drag_update(&mut dragging, &held_left),
+            SliderDragUpdate::Continue
+        );
+        assert!(dragging.is_some());
+        assert_eq!(
+            slider_drag_update(&mut dragging, &MouseMoveEvent::default()),
+            SliderDragUpdate::Ended
+        );
+        assert!(dragging.is_none());
+        assert_eq!(
+            slider_drag_update(&mut dragging, &MouseMoveEvent::default()),
+            SliderDragUpdate::Idle
+        );
+
+        dragging = Some(());
+        assert!(stop_slider_drag(&mut dragging));
+        assert!(dragging.is_none());
+        assert!(!stop_slider_drag(&mut dragging));
     }
 }
 
