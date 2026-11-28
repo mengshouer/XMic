@@ -32,7 +32,7 @@ Download the latest Windows x64 installer, standalone executable, or portable ar
 
 ## Requirements
 
-- Tested on Windows 10 and Windows 11.
+- Targets Windows 10 22H2 and Windows 11 x64, with a usable Direct3D graphics driver.
 - A separately installed [VB-CABLE](https://vb-audio.com/Cable/) is recommended. XMic does not download, install, or bundle a virtual audio driver.
 - With a standard VB-CABLE installation, XMic automatically pairs the `CABLE Input` render endpoint with the `CABLE Output` capture endpoint.
 - Other virtual audio devices require manually selecting and confirming their render/capture endpoint pair. The pair must be confirmed again if a driver reinstall changes its endpoint IDs or recorded friendly identities.
@@ -42,7 +42,7 @@ XMic does not change the default Windows playback device or microphone. When aut
 
 ## Downloads
 
-Download the latest build from [GitHub Releases](https://github.com/mengshouer/XMic/releases/latest). Every release publishes four Windows x64 payloads, all listed in `SHA256SUMS.txt`:
+Download the latest build from [GitHub Releases](https://github.com/mengshouer/XMic/releases/latest). Releases publish Windows x64 installer, standalone and portable payloads, all listed in `SHA256SUMS.txt`. A matching MPL source archive is included only when required by the resolved dependencies:
 
 | Payload                             | Use                                                                        |
 | ----------------------------------- | -------------------------------------------------------------------------- |
@@ -51,7 +51,7 @@ Download the latest build from [GitHub Releases](https://github.com/mengshouer/X
 | `XMic_x64-portable.zip`             | Portable archive. Extract it and run `XMic.exe` from the extracted folder. |
 | `XMic_<version>_MPL-2.0-source.zip` | Source Code Form for the MPL-2.0 dependencies.                             |
 
-Only x64 is published today. The standalone executable and the portable archive require the system Microsoft Edge WebView2 Evergreen Runtime and do not download or install it; the installer keeps its bootstrapper. No edition updates itself: use `scoop update` for a Scoop install, and replace the program files manually otherwise.
+Only x64 is published. The interface is native GPUI and does not require or install WebView2. No edition updates itself: use `scoop update` for Scoop installations and replace program files manually otherwise.
 
 ### Replacing the DSP library
 
@@ -66,35 +66,34 @@ A replacement library is not checksum- or signature-verified, and only the expor
 
 ## Building from Source
 
-Development and packaging require Windows, Node.js 24, Rust 1.97.0, Visual Studio 2022 C++ tools, and a Windows SDK. Node and Rust versions are pinned by `.node-version` and `rust-toolchain.toml`. The repository includes a verified WebRTC DSP DLL, so normal builds do not download or compile WebRTC.
+Use Windows, the Rust toolchain pinned in `rust-toolchain.toml`, Visual Studio C++ tools, a Windows SDK containing `fxc.exe`, and NSIS 3.11. Node.js, npm and WebView2 are not required. The repository contains a verified WebRTC DSP DLL; ordinary builds do not rebuild WebRTC.
 
 ```powershell
-npm ci
-npm run bundle
+cargo xtask prepare
+cargo run -p xmic-desktop --bin xmic
 ```
 
-For frontend development, run `npm run build` or `npm run tauri dev`. `npm run bundle` is the only release-packaging entry point: it checks version consistency, generates license resources from the locked Cargo and npm dependency graphs, verifies the checked-in WebRTC artifact, builds the NSIS installer with Cargo lockfile enforcement, verifies that every license notice is embedded as a lazy frontend chunk, and then prepares and validates `artifacts/release/` including the portable archive, the MPL-2.0 source archive, and `SHA256SUMS.txt`. Ordinary `cargo check`, `cargo test`, and `cargo clippy` commands do not depend on generated license resources.
-
-Rebuilding WebRTC is only necessary after changing `native/webrtc-audio-processing/`, changing the WebRTC build recipe, or updating the WebRTC revision. It additionally requires PowerShell 7, Windows SDK 10.0.26100.0, Debugging Tools for Windows, and at least 20 GB of free disk space:
+Validation and release packaging:
 
 ```powershell
-.\scripts\bootstrap-webrtc.ps1
-.\scripts\build-webrtc.ps1 -Jobs 2
-npm run artifacts:check
-```
-
-The WebRTC revision is pinned in `native/webrtc-audio-processing/webrtc-lock.json`. Rebuilding the DLL also generates its third-party notice and `PROVENANCE.json`. `npm run artifacts:check` verifies the DLL, notice, provenance, overlay sources, and lockfile hashes. Missing or stale license text, required source bundles, notices, or WebRTC artifacts block release packaging.
-
-Common checks:
-
-```powershell
-npm test
-npm run build
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-npm run bundle
+cargo xtask bundle
+./scripts/verify-native-release.ps1
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete contribution and validation workflow.
+`cargo xtask bundle` verifies locked dependency notices and WebRTC provenance, builds the native EXE and NSIS installer, then prepares `artifacts/release/` and its exact checksum list. Notices are displayed on demand in About. Override SDK/tool paths with `GPUI_FXC_PATH` and `XMIC_MAKENSIS` when needed.
+
+Only changes to the native DSP or pinned WebRTC revision require PowerShell 7, the full WebRTC toolchain and additional disk space:
+
+```powershell
+pwsh -File scripts/bootstrap-webrtc.ps1
+pwsh -File scripts/build-webrtc.ps1
+cargo xtask artifacts
+```
+
+Existing audio settings and trusted endpoint pairs retain their paths. Language and theme are stored in `app-preferences.json`; the initial native launch starts these two preferences from defaults rather than reading the old WebView profile. Fully exit the old tray instance before upgrading. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Acknowledgements
 
@@ -102,12 +101,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete contribution and validat
 - **[RNNoise](https://gitlab.xiph.org/xiph/rnnoise)** & **[nnnoiseless](https://github.com/jneem/nnnoiseless)** — Xiph.Org's recurrent neural network noise suppression model and its pure-Rust implementation.
 - **[Rubato](https://github.com/HEnquist/rubato)** & **[rtrb](https://github.com/mgeier/rtrb)** — asynchronous audio resampling and realtime-safe wait-free ring buffers.
 - **[windows-rs](https://github.com/microsoft/windows-rs)** — Rust bindings for Windows WASAPI audio capture, loopback reference, and endpoint topology monitoring.
-- **[Tauri](https://tauri.app/)**, **[React](https://react.dev/)**, & **[Lucide](https://lucide.dev/)** — desktop application shell, UI framework, and iconography.
+- **[GPUI](https://gpui.rs/)** and **[Lucide](https://lucide.dev/)** — native interface framework and embedded iconography.
 - **[VB-CABLE](https://vb-audio.com/Cable/)** — virtual audio driver commonly paired with XMic for routing processed microphone audio into voice and game apps.
 - **[Linux Do Community](https://linux.do/)** — community discussion, testing, and feedback.
 
 ## License
 
-XMic is licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attribution. Every release embeds the complete dependency notices in the About page and publishes the MPL-2.0 Source Code Form as `XMic_<version>_MPL-2.0-source.zip`.
+XMic is licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attribution. Every release embeds the complete dependency notices in the About page and, when required by the release graph, publishes MPL-2.0 Source Code Form as `XMic_<version>_MPL-2.0-source.zip`.
 
 The Windows installer, the standalone executable, and the portable archive are all unsigned. Release pages provide `SHA256SUMS.txt` and an unsigned-binary warning, while a GitHub build attestation records build provenance. Verify the SHA-256 checksum before running any payload, and expect Windows SmartScreen to report an unknown publisher.

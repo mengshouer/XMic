@@ -1,0 +1,19 @@
+[package]
+name = "xmic-app-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rtrb.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+windows.workspace = true
+xmic-engine-core = { path = "../engine-core" }
+xmic-engine-protocol = { path = "../engine-protocol" }
+xmic-engine-runtime = { path = "../engine-runtime" }
+xmic-platform-api = { path = "../platform-api" }
+xmic-platform-windows = { path = "../platform-windows" }
+xmic-rnnoise-dsp = { path = "../rnnoise-dsp" }
+xmic-webrtc-dsp = { path = "../webrtc-dsp" }

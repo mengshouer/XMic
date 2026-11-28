@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/nical/rust_debug",
+  "version": "0.4.5",
+  "declaredLicense": "MIT/Apache-2.0",
+  "selectedLicense": "MIT",
+  "authors": [
+    "Nicolas Silva <nical@fastmail.com>"
+  ],
+  "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+  "evidence": "Published Cargo.toml license declaration; packaged source omits the license text. Standard MIT permission text is included alongside upstream authors and repository attribution."
+}

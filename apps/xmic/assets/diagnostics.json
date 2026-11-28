@@ -1,0 +1,158 @@
+[
+  {
+    "label": "dsp.diagnostics.pipelineLatency",
+    "metric": "pipelineLatencyMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.pipelineLatencyHelp"
+  },
+  {
+    "label": "dsp.diagnostics.captureLatency",
+    "metric": "captureLatencyMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.captureLatencyHelp"
+  },
+  {
+    "label": "dsp.diagnostics.dspLatency",
+    "metric": "dspLatencyMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.dspLatencyHelp"
+  },
+  {
+    "label": "dsp.diagnostics.outputLatency",
+    "metric": "outputLatencyMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.outputLatencyHelp"
+  },
+  {
+    "label": "dsp.diagnostics.hostDelay",
+    "metric": "hostDelayMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.hostDelayHelp"
+  },
+  {
+    "label": "dsp.diagnostics.rawSkew",
+    "metric": "hostDelayRawSkewMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.rawSkewHelp"
+  },
+  {
+    "label": "dsp.diagnostics.hostJitter",
+    "metric": "hostDelayJitterMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.hostJitterHelp"
+  },
+  {
+    "label": "dsp.diagnostics.calibration",
+    "metric": "hostDelayCalibrationState",
+    "unit": "",
+    "help": "dsp.diagnostics.calibrationHelp"
+  },
+  {
+    "label": "dsp.diagnostics.delayResets",
+    "metric": "hostDelayResetEvents",
+    "unit": "",
+    "help": "dsp.diagnostics.delayResetsHelp"
+  },
+  {
+    "label": "dsp.diagnostics.aecDelay",
+    "metric": "aecEstimatedDelayMs",
+    "unit": "ms",
+    "help": "dsp.diagnostics.aecDelayHelp"
+  },
+  {
+    "label": "dsp.diagnostics.erl",
+    "metric": "aecEchoReturnLossDb",
+    "unit": "dB",
+    "help": "dsp.diagnostics.erlHelp"
+  },
+  {
+    "label": "dsp.diagnostics.erle",
+    "metric": "aecEchoReturnLossEnhancementDb",
+    "unit": "dB",
+    "help": "dsp.diagnostics.erleHelp"
+  },
+  {
+    "label": "dsp.diagnostics.residualEcho",
+    "metric": "aecResidualEchoLikelihood",
+    "unit": "",
+    "help": "dsp.diagnostics.residualEchoHelp"
+  },
+  {
+    "label": "dsp.diagnostics.attenuation",
+    "metric": "aecAttenuationDb",
+    "unit": "dB",
+    "help": "dsp.diagnostics.attenuationHelp"
+  },
+  {
+    "label": "dsp.diagnostics.inputPeak",
+    "metric": "inputPeakDbfs",
+    "unit": "dBFS",
+    "help": "dsp.diagnostics.inputPeakHelp"
+  },
+  {
+    "label": "dsp.diagnostics.outputPeak",
+    "metric": "outputPeakDbfs",
+    "unit": "dBFS",
+    "help": "dsp.diagnostics.outputPeakHelp"
+  },
+  {
+    "label": "dsp.diagnostics.inputClipping",
+    "metric": "inputClippedSamples",
+    "unit": "",
+    "help": "dsp.diagnostics.inputClippingHelp"
+  },
+  {
+    "label": "dsp.diagnostics.limiterSamples",
+    "metric": "limiterLimitedSamples",
+    "unit": "",
+    "help": "dsp.diagnostics.limiterSamplesHelp"
+  },
+  {
+    "label": "dsp.diagnostics.rnnoiseVad",
+    "metric": "vadProbability",
+    "unit": "",
+    "help": "dsp.diagnostics.rnnoiseVadHelp"
+  },
+  {
+    "label": "dsp.diagnostics.speechVad",
+    "metric": "speechVadActive",
+    "unit": "",
+    "help": "dsp.diagnostics.speechVadHelp"
+  },
+  {
+    "label": "dsp.diagnostics.gateState",
+    "metric": "vadGateOpen",
+    "unit": "",
+    "help": "dsp.diagnostics.gateStateHelp"
+  },
+  {
+    "label": "dsp.diagnostics.gateEvents",
+    "metric": "vadGateOpenEvents",
+    "unit": "",
+    "help": "dsp.diagnostics.gateEventsHelp"
+  },
+  {
+    "label": "dsp.diagnostics.echoGuardState",
+    "metric": "echoGuardActive",
+    "unit": "",
+    "help": "dsp.diagnostics.echoGuardStateHelp"
+  },
+  {
+    "label": "dsp.diagnostics.echoGuardEvents",
+    "metric": "echoGuardActiveEvents",
+    "unit": "",
+    "help": "dsp.diagnostics.echoGuardEventsHelp"
+  },
+  {
+    "label": "dsp.diagnostics.nearendCandidates",
+    "metric": "echoGuardNearendCandidateEvents",
+    "unit": "",
+    "help": "dsp.diagnostics.nearendCandidatesHelp"
+  },
+  {
+    "label": "dsp.diagnostics.echoGuardReleases",
+    "metric": "echoGuardReleaseEvents",
+    "unit": "",
+    "help": "dsp.diagnostics.echoGuardReleasesHelp"
+  }
+]

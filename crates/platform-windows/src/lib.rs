@@ -24,7 +24,9 @@ use windows::{
 };
 use xmic_platform_api::{AudioPlatform, DataFlow, DeviceRole, EndpointDescriptor, PlatformError};
 
+mod autostart;
 mod capture;
+mod desktop_tray;
 mod dialogs;
 mod file_ops;
 mod format;
@@ -34,6 +36,8 @@ mod output;
 mod stream;
 mod system_lifecycle;
 
+pub use autostart::{launch_at_login_enabled, set_launch_at_login};
+pub use desktop_tray::{DesktopTray, TrayCommand, TrayPresentation, DESKTOP_ACTIVATION_MESSAGE};
 pub use dialogs::show_error_dialog;
 pub use file_ops::atomic_replace;
 

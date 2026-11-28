@@ -315,9 +315,9 @@ try {
     $lock.provenanceSha256 = Get-LowercaseSha256 $stagedProvenance
     Write-Utf8Json -Value $lock -Path $stagedLockPath
 
-    $checker = Join-Path $PSScriptRoot "check-webrtc-artifacts.mjs"
-    Invoke-Checked -Command "node" -Arguments @(
-        $checker,
+    Invoke-Checked -Command "cargo" -Arguments @(
+        "run", "--manifest-path", (Join-Path $projectRoot "Cargo.toml"),
+        "--locked", "-p", "xtask", "--", "artifacts",
         "--artifact-root", $stagedArtifactRoot,
         "--lock", $stagedLockPath)
 

@@ -1,0 +1,142 @@
+[
+  {
+    "path": "/dsp/agc2/fixedGainDb",
+    "label": "dsp.agc2.fixedGain",
+    "help": "dsp.agc2.fixedGainHelp",
+    "minimum": 0,
+    "maximum": 30,
+    "step": 0.5,
+    "suffix": "dB",
+    "slider": false
+  },
+  {
+    "path": "/dsp/agc2/headroomDb",
+    "label": "dsp.agc2.headroom",
+    "help": "dsp.agc2.headroomHelp",
+    "minimum": 0,
+    "maximum": 30,
+    "step": 0.5,
+    "suffix": "dB",
+    "slider": false
+  },
+  {
+    "path": "/dsp/agc2/maxGainDb",
+    "label": "dsp.agc2.maxGain",
+    "help": "dsp.agc2.maxGainHelp",
+    "minimum": 0.1,
+    "maximum": 50,
+    "step": 0.5,
+    "suffix": "dB",
+    "slider": false
+  },
+  {
+    "path": "/dsp/agc2/initialGainDb",
+    "label": "dsp.agc2.initialGain",
+    "help": "dsp.agc2.initialGainHelp",
+    "minimum": 0,
+    "maximum": null,
+    "step": 0.5,
+    "suffix": "dB",
+    "slider": false
+  },
+  {
+    "path": "/dsp/agc2/maxGainChangeDbPerSecond",
+    "label": "dsp.agc2.gainSpeed",
+    "help": "dsp.agc2.gainSpeedHelp",
+    "minimum": 0.1,
+    "maximum": 20,
+    "step": 0.5,
+    "suffix": "dB/s",
+    "slider": false
+  },
+  {
+    "path": "/dsp/agc2/maxOutputNoiseLevelDbfs",
+    "label": "dsp.agc2.noiseLimit",
+    "help": "dsp.agc2.noiseLimitHelp",
+    "minimum": -90,
+    "maximum": 0,
+    "step": 1,
+    "suffix": "dBFS",
+    "slider": false
+  },
+  {
+    "path": "/dsp/vadGate/threshold",
+    "label": "dsp.vad.threshold",
+    "help": "dsp.vad.thresholdHelp",
+    "minimum": 0,
+    "maximum": 1,
+    "step": 0.05,
+    "suffix": "",
+    "slider": true
+  },
+  {
+    "path": "/dsp/vadGate/confirmationMs",
+    "label": "dsp.vad.confirmation",
+    "help": "dsp.vad.confirmationHelp",
+    "minimum": 10,
+    "maximum": 1000,
+    "step": 10,
+    "suffix": "ms",
+    "slider": false
+  },
+  {
+    "path": "/dsp/vadGate/holdMs",
+    "label": "dsp.vad.hold",
+    "help": "dsp.vad.holdHelp",
+    "minimum": 0,
+    "maximum": 10000,
+    "step": 10,
+    "suffix": "ms",
+    "slider": false
+  },
+  {
+    "path": "/dsp/vadGate/floorDb",
+    "label": "dsp.vad.floor",
+    "help": "dsp.vad.floorHelp",
+    "minimum": -90,
+    "maximum": 0,
+    "step": 1,
+    "suffix": "dB",
+    "slider": false
+  },
+  {
+    "path": "/dsp/vadGate/attackMs",
+    "label": "dsp.vad.attack",
+    "help": "dsp.vad.attackHelp",
+    "minimum": 0.1,
+    "maximum": 10000,
+    "step": 1,
+    "suffix": "ms",
+    "slider": false
+  },
+  {
+    "path": "/dsp/vadGate/releaseMs",
+    "label": "dsp.vad.release",
+    "help": "dsp.vad.releaseHelp",
+    "minimum": 0.1,
+    "maximum": 10000,
+    "step": 1,
+    "suffix": "ms",
+    "slider": false
+  },
+  {
+    "path": "/dsp/limiter/ceilingDbfs",
+    "label": "dsp.limiter.ceiling",
+    "help": "dsp.limiter.ceilingHelp",
+    "minimum": -30,
+    "maximum": 0,
+    "step": 0.5,
+    "suffix": "dBFS",
+    "slider": false
+  },
+  {
+    "path": "/dsp/limiter/releaseMs",
+    "label": "dsp.limiter.release",
+    "help": "dsp.limiter.releaseHelp",
+    "minimum": 0.1,
+    "maximum": 10000,
+    "step": 1,
+    "suffix": "ms",
+    "slider": false
+  }
+]
