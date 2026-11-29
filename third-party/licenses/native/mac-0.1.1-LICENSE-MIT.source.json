@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/reem/rust-mac.git",
+  "version": "0.1.1",
+  "declaredLicense": "MIT/Apache-2.0",
+  "selectedLicense": "MIT",
+  "authors": [
+    "Jonathan Reem <jonathan.reem@gmail.com>"
+  ],
+  "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+  "evidence": "Published Cargo.toml license declaration; package and pinned upstream tree omit a license text. Standard MIT permission text is included with the package authors and repository attribution."
+}

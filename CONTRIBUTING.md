@@ -1,45 +1,77 @@
 # Contributing to XMic
 
-Thank you for contributing to XMic. Before submitting a change, confirm that it is within the project's scope and do not commit personal environment files, build caches, or unaudited binaries.
-
-## Development Environment
-
-XMic targets Windows 10 22H2 and Windows 11. After installing the required tools, run the following commands from the repository root:
-
-```powershell
-npm ci
-cargo test --workspace --locked
-npm test
-```
-
-Use the Node.js version in `.node-version` and the Rust version in `rust-toolchain.toml`. The repository includes the WebRTC DSP DLL required for ordinary builds. Run `scripts/bootstrap-webrtc.ps1` and `scripts/build-webrtc.ps1` with PowerShell 7 only when changing the native WebRTC code, its build recipe, or its pinned revision. Do not commit the WebRTC checkout.
-
-## Pre-Submission Checks
-
-Run at least:
+XMic targets Windows 10 22H2 and Windows 11, x86-64. Use the Rust toolchain in
+`rust-toolchain.toml`, Visual Studio C++ build tools, and a Windows SDK with
+`fxc.exe`. Release packaging also needs NSIS 3.11 or later. Node, npm and
+WebView2 are not part of the application build.
 
 ```powershell
+cargo xtask prepare
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-npm test
-npm run bundle
+cargo xtask bundle
+./scripts/verify-native-release.ps1
 ```
 
-`npm run bundle` checks version consistency, generates license resources, verifies the checked-in WebRTC artifact, builds the NSIS installer, verifies that every license notice is embedded as a lazy frontend chunk, and then prepares and validates the NSIS installer, the standalone `XMic.exe`, the portable archive, the MPL-2.0 source archive, and `SHA256SUMS.txt` under `artifacts/release/`. Generated license resources are written under the ignored `artifacts/licenses/` directory; do not copy them into the repository manually. Release and scheduled Security workflows audit all npm and Cargo dependencies. A bare `npm run build` does not generate them, so run `npm run licenses:generate` first when working on the About page; otherwise the three generated notice chunks are silently missing from the frontend build.
+Set `GPUI_FXC_PATH` to the full path of the SDK shader compiler if auto-detection
+is unavailable. Packaging finds `makensis.exe` on PATH or in the standard NSIS
+installation directory under Program Files. Set `XMIC_MAKENSIS` to its full
+path for a custom installation. CI installs NSIS 3.11 and exports that path
+explicitly. All build inputs are included in the repository or resolved from
+`Cargo.lock`; `cargo xtask prepare` generates the dependency notices from those
+inputs on each checkout.
+The UI smoke probe requires an interactive Windows desktop with a usable
+Direct3D adapter; headless CI runs the standalone and portable runtime probes
+with `verify-native-release.ps1 -SkipUi`. The opt-in native widget fixture also
+requires a driver that implements its request/acknowledgement protocol and an
+explicit `XMIC_NATIVE_FIXTURE_DIR` for the driver's output files. It is ignored
+by ordinary `cargo test` runs.
 
-## Licenses and Dependencies
+## Structure
 
-XMic-authored code is licensed under MIT. When adding or upgrading a dependency, review its SPDX expression, distributable license text, and whether its license requires Source Code Form to accompany the executable. Commit lockfile updates together with dependency changes. `scripts/generate-third-party-notices.mjs` generates the license notices; do not edit generated output manually.
+- `apps/xmic`: GPUI workspace and Windows desktop entry point.
+- `crates/app-runtime`: renderer-independent engine ownership, helper IPC,
+  lifecycle, settings, diagnostic trace and UI model.
+- `crates/platform-windows`: WASAPI, endpoint/lifecycle monitors, local IPC,
+  native tray and user-level startup registration.
+- `xtask`: locked dependency notices, artifact verification and packaging driver.
+- `installer/xmic.nsi`: current-user native installer.
 
-The release delivers licenses in two places. The complete dependency notices are embedded in the application and shown in the About page, which loads each notice on demand. The MPL-2.0 Source Code Form is published separately as `XMic_<version>_MPL-2.0-source.zip`, containing `MPL_SOURCE_CODE.txt`, `LICENSE-MPL-2.0.txt`, and the `sources/` tree; keep the generated manifest paths consistent with that archive layout. The NSIS installer no longer installs notice files or a second copy of the WebRTC DLL, because both are embedded in the executable.
+Keep UI calls non-blocking. Dispatch Start/Stop/Apply through ApplicationService
+and render cached snapshots. The audio helper entry point and runtime self-test
+must run before GPUI, single-instance arbitration or graphical initialization.
+Explicit Quit must finish engine shutdown before the GPUI event loop exits.
 
-The WebRTC DLL is distributed as a checked-in Windows artifact. After changing `native/webrtc-audio-processing/`, the WebRTC build recipe, or the pinned revision, rerun `scripts/build-webrtc.ps1` and commit a matching `webrtc-lock.json`, notice, `PROVENANCE.json`, and DLL. Provenance must record the source revisions, GN arguments, SDK version, tool versions, and overlay hashes, and `npm run artifacts:check` must pass.
+Keep changes scoped. Preserve the DSP preset contract: EchoGuard is exclusive
+to Strong. UI controls edit a draft, and Apply commits the complete settings
+transaction. Active route labels must represent the applied runtime route.
+No microphone samples may be saved or uploaded by Debug mode.
+Windows MSVC builds use the static CRT configuration so release EXEs do not
+require a separately installed VC Runtime.
 
-## Pull Requests
+## Licenses and release inputs
 
-Describe behavioral changes, validation commands, and any Windows-only validation limitations in the pull request. Keep commits small and focused. If a change affects release packaging, dependencies, or licensing, state the affected scope explicitly. CI performs a complete packaging build plus standalone and portable runtime smoke tests on Windows; merge only after it passes.
+`cargo xtask prepare` checks the locked WebRTC artifact and generates the full
+Cargo notice document under ignored `artifacts/licenses/`. Only use
+`prepare --online` when reviewing a new dependency whose package omits its
+license file. Review and commit the version-specific text, provenance and
+SHA-256 under `third-party/licenses/native/`; ordinary packaging uses those
+local reviewed inputs and fails on missing files or hash mismatches.
 
-## Privacy and Vulnerabilities
+`cargo xtask bundle` creates the NSIS installer, standalone executable, portable
+ZIP, conditional MPL source archive and exact SHA256SUMS.txt. A generated
+release manifest is shared by verification and publishing. All binaries are
+unsigned. Never commit generated release binaries or personal data.
 
-Respect the project's privacy and security boundaries: XMic processes audio locally and does not require network access at runtime. Do not disclose security vulnerabilities in a public issue. Follow [SECURITY.md](SECURITY.md) to report them privately.
+The checked-in WebRTC artifact is rebuilt only when changing the native DSP,
+its pinned revision or native build recipe. Use PowerShell 7 with
+`scripts/bootstrap-webrtc.ps1` and `scripts/build-webrtc.ps1`. The staged
+artifact verifier accepts `cargo xtask artifacts --artifact-root <directory>
+--lock <lockfile>` and validates checksums, source overlays and provenance.
+
+Before publishing, exercise native keyboard and mouse controls, high DPI,
+light/dark/system themes, Chinese/English text, tray hiding/restoring,
+notifications, device changes and sleep/session recovery. Test upgrade and
+uninstall in an isolated Windows environment, retaining existing settings and
+trusted endpoint pairs. Do not modify the Windows default audio devices.

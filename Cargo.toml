@@ -1,6 +1,8 @@
 [workspace]
 members = [
   "apps/audio-spike",
+  "apps/xmic",
+  "crates/app-runtime",
   "crates/engine-core",
   "crates/engine-protocol",
   "crates/engine-runtime",
@@ -8,12 +10,16 @@ members = [
   "crates/platform-windows",
   "crates/rnnoise-dsp",
   "crates/webrtc-dsp",
-  "src-tauri",
+  "xtask",
 ]
 resolver = "2"
+exclude = ["vendor/gpui"]
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
 
 [workspace.package]
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/mengshouer/XMic"
@@ -41,9 +47,19 @@ windows = { version = "0.62.2", features = [
   "Win32_System_Performance",
   "Win32_System_Pipes",
   "Win32_System_RemoteDesktop",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_System_Variant",
+  "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.xmic-desktop]
+opt-level = "s"

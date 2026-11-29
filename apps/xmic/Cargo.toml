@@ -1,0 +1,25 @@
+[package]
+name = "xmic-desktop"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "xmic"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+gpui = { version = "=0.2.2", default-features = false }
+raw-window-handle = "0.6.2"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+windows.workspace = true
+xmic-app-runtime = { path = "../../crates/app-runtime" }
+xmic-engine-protocol = { path = "../../crates/engine-protocol" }
+xmic-platform-api = { path = "../../crates/platform-api" }
+xmic-platform-windows = { path = "../../crates/platform-windows" }
+
+[build-dependencies]
+embed-resource = "3.0"

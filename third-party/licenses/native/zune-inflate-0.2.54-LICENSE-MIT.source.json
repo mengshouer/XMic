@@ -1,0 +1,9 @@
+{
+  "repository": null,
+  "version": "0.2.54",
+  "declaredLicense": "MIT OR Apache-2.0 OR Zlib",
+  "selectedLicense": "MIT",
+  "authors": [],
+  "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+  "evidence": "Published Cargo.toml license declaration; packaged source omits the license text. Standard MIT permission text is included alongside upstream authors and repository attribution."
+}
