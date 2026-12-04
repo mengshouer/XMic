@@ -5850,9 +5850,13 @@ dependencies = [
 name = "xmic-app-runtime"
 version = "0.5.0"
 dependencies = [
+ "dunce",
+ "getrandom 0.3.4",
  "rtrb",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "url",
  "windows 0.62.2",
  "xmic-engine-core",
  "xmic-engine-protocol",

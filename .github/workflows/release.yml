@@ -66,8 +66,10 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $manifest=Get-Content artifacts/release-manifest.json -Raw | ConvertFrom-Json
+          $update=Get-Content artifacts/release/update.json -Raw | ConvertFrom-Json
           $files=@($manifest.payloads | ForEach-Object {Join-Path 'artifacts/release' $_})
           $files+=Join-Path 'artifacts/release' 'SHA256SUMS.txt'
-          $notes="Native GPUI Windows x64 release. No WebView2 runtime is required. All binaries are unsigned; verify SHA256SUMS.txt before running. Windows SmartScreen may report an unknown publisher."
+          $notes=[string]$update.releaseNotes
+          if ([string]::IsNullOrWhiteSpace($notes)) {throw 'Update manifest release notes are empty'}
           & gh release create $env:RELEASE_TAG --target $env:GITHUB_SHA --title "XMic $env:RELEASE_VERSION" --notes $notes --draft @files
           if ($LASTEXITCODE -ne 0) {throw 'GitHub release publication failed'}

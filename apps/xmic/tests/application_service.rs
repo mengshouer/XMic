@@ -11,6 +11,7 @@ use xmic_app_runtime::{
     runtime::discover_runtime_paths,
     service::{ApplicationCommand, ApplicationService, ApplicationSnapshot},
     settings_store::SettingsStore,
+    updater::{UpdaterPreferences, UpdaterStore},
 };
 use xmic_engine_protocol::{EngineOutput, EngineSettings};
 
@@ -69,6 +70,12 @@ fn isolated_service_preserves_failed_results_and_preferences_without_an_audio_ro
     )
     .unwrap();
     let paths = discover_runtime_paths(executable, None, None).unwrap();
+    UpdaterStore::new(paths.config_dir.clone())
+        .save_preferences(&UpdaterPreferences {
+            check_on_startup: false,
+            ..Default::default()
+        })
+        .unwrap();
     let runtime = paths.runtime_root.clone();
     let mut service = ApplicationService::start(paths, None).unwrap();
     let initial = wait_for(&service, |s| {
@@ -77,6 +84,8 @@ fn isolated_service_preserves_failed_results_and_preferences_without_an_audio_ro
     assert!(!initial.engine.desired_enabled);
     assert_eq!(initial.engine.output, EngineOutput::Inactive);
     assert!(initial.lifecycle.start_in_tray);
+    assert!(!initial.updater.preferences.check_on_startup);
+    assert!(!initial.updater.check.in_flight);
     let mut invalid = settings.clone();
     invalid.dsp.rnnoise.enabled = false;
     invalid.dsp.vad_gate.enabled = true;

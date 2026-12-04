@@ -51,7 +51,7 @@ Download the latest build from [GitHub Releases](https://github.com/mengshouer/X
 | `XMic_x64-portable.zip`             | Portable archive. Extract it and run `XMic.exe` from the extracted folder. |
 | `XMic_<version>_MPL-2.0-source.zip` | Source Code Form for the MPL-2.0 dependencies.                             |
 
-Only x64 is published. The interface is native GPUI and does not require or install WebView2. No edition updates itself: use `scoop update` for Scoop installations and replace program files manually otherwise.
+Only x64 is published. The interface is native GPUI and does not require or install WebView2. Open **About → Updates** to check, download and explicitly install an update; downloads are never installed automatically. Scoop users can continue to run `scoop update`.
 
 ### Replacing the DSP library
 

@@ -30,16 +30,23 @@ mod desktop_tray;
 mod dialogs;
 mod file_ops;
 mod format;
+mod installation;
 mod ipc;
 mod monitor;
 mod output;
 mod stream;
 mod system_lifecycle;
 
-pub use autostart::{launch_at_login_enabled, set_launch_at_login};
+pub use autostart::{
+    capture_startup_registration, launch_at_login_enabled, restore_startup_registration,
+    set_launch_at_login, StartupRegistration,
+};
 pub use desktop_tray::{DesktopTray, TrayCommand, TrayPresentation, DESKTOP_ACTIVATION_MESSAGE};
 pub use dialogs::show_error_dialog;
 pub use file_ops::atomic_replace;
+pub use installation::{
+    is_registered_install, registered_install, set_registered_version, RegisteredInstall,
+};
 
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKGROUND_WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(2);

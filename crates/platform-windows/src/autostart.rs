@@ -10,6 +10,41 @@ const APPROVED: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const NAME: PCWSTR = w!("XMic");
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartupRegistration {
+    run: Option<Vec<u8>>,
+    approved: Option<Vec<u8>>,
+}
+
+pub fn capture_startup_registration() -> Result<StartupRegistration, String> {
+    Ok(StartupRegistration {
+        run: read_value(RUN, RRF_RT_REG_SZ)?,
+        approved: read_value(APPROVED, RRF_RT_REG_BINARY)?,
+    })
+}
+
+pub fn restore_startup_registration(registration: &StartupRegistration) -> Result<(), String> {
+    if registration
+        .run
+        .as_ref()
+        .is_some_and(|data| data.len() > 65536 || data.len() % 2 != 0)
+        || registration
+            .approved
+            .as_ref()
+            .is_some_and(|data| data.len() > 65536)
+    {
+        return Err("invalid saved startup registration".into());
+    }
+    if read_value(RUN, RRF_RT_REG_SZ)? != registration.run {
+        write_value(RUN, REG_SZ, registration.run.as_deref())?;
+    }
+    if read_value(APPROVED, RRF_RT_REG_BINARY)? != registration.approved {
+        write_value(APPROVED, REG_BINARY, registration.approved.as_deref())?;
+    }
+    Ok(())
+}
+
 pub fn launch_at_login_enabled() -> Result<bool, String> {
     if read_value(RUN, RRF_RT_REG_SZ)?.is_none() {
         return Ok(false);

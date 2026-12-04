@@ -59,6 +59,7 @@ BEGIN
    VALUE "OriginalFilename", "XMic.exe"
    VALUE "ProductName", "XMic"
    VALUE "ProductVersion", "{version}"
+   VALUE "XMicUpdateProtocol", "2"
   END
  END
  BLOCK "VarFileInfo"

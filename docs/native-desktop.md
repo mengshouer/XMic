@@ -42,6 +42,63 @@ Debug captures typed numeric metrics and structured reason codes only, with
 and free-text errors. Device diagnostics are a separate explicit copy action
 with friendly names and stable identifier hashes. No trace records audio.
 
+## Updates and direct executable links
+
+About → Updates keeps two independent paths:
+
+- **Official update** checks the configured stable-release manifest and offers its
+  selected package only when a newer eligible version exists.
+- **From link** accepts a complete HTTPS URL to the XMic x64 main executable. It
+  does not need the official manifest, a version template, a mirror prefix or a
+  companion JSON file. The URL can include a query string and need not end in
+  `.exe`; redirects must remain HTTPS. Downloads stream to an isolated cache and
+  can be paused/resumed only when a strong ETag safely identifies the same file.
+
+The downloaded file is inspected without executing it. The check validates the
+PE architecture/layout, XMic version resources, update-protocol compatibility,
+version direction, actual size and SHA-256. Official downloads are compared with
+the manifest's expected size/hash. A direct link has no trusted expected hash by
+default, so a computed hash is only an integrity identifier; it does not prove
+official authorship. A valid Authenticode signature does not by itself identify
+XMic as the publisher. Do not treat a direct link as an official update.
+
+The direct URL is saved only after the user starts a download. Official check
+preferences and candidates remain separate from direct-file task state, so an
+official check failure cannot block or overwrite a direct-link task. No direct
+file downloads or installations occur automatically at startup.
+
+Advanced options retain the startup-check toggle, an optional HTTPS official
+manifest URL, and an update-only proxy mode (System, Direct or an explicit HTTP
+proxy). The proxy is scoped to update requests; failures do not silently bypass
+an explicitly selected proxy. Legacy mirror-prefix settings are backed up and
+migrated to a concrete manifest URL where applicable; they are not converted to
+proxy settings. Legacy fixed download links may be prefilled as direct links,
+but are never downloaded automatically. URL templates are not applied.
+
+The Ready file survives restart while its cached bytes remain available. **Restart
+and install** explicitly starts a helper copied from the current trusted
+executable, stops the application, replaces only its main EXE, and launches the
+new version in the original user context. The helper retains a durable program
+and application-settings backup until critical initialization completes and the
+actual interface/tray event loop sends a single startup confirmation. It then
+commits the update immediately. There is no continuing heartbeat, observation
+period or startup deadline; slow or unresponsive startup alone does not trigger
+automatic rollback. A failed replacement, an explicit unsuccessful exit before
+confirmation, or an interrupted uncommitted update restores the previous program
+and settings. Portable data and unrelated files are retained; a registered
+installation's DisplayVersion is updated or restored with its executable.
+Administrator permission is requested only if a registered installation requires
+it.
+
+Quitting XMic normally before startup confirmation rolls the unconfirmed update
+back without recording that version as a failed-start target. A confirmed update
+remains installed after normal exit. While a live new process is awaiting
+confirmation, the helper retains recovery data and waits for confirmation or an
+explicit exit; it does not terminate the process after a time limit. Update
+protocol 2 identifies this one-time confirmation contract; executables using a
+different protocol are rejected before installation. None of these steps run
+until the user chooses Restart and install.
+
 ## Reproducible validation
 
 ```powershell

@@ -27,6 +27,13 @@ pub enum StartupOption {
     StartEngineOnLaunch,
 }
 
+#[derive(Clone, Copy)]
+pub enum UpdateAddress {
+    Download,
+    Manifest,
+    Proxy,
+}
+
 #[derive(Clone)]
 pub enum Action {
     Quit,
@@ -59,6 +66,22 @@ pub enum Action {
     FocusRoute(String),
     Refresh,
     ExpandTrusted,
+    UpdateCheck,
+    UpdateCancel,
+    UpdateAdvanced,
+    UpdateStartup(bool),
+    UpdateSaveAddress(UpdateAddress),
+    UpdateResetAddress(UpdateAddress),
+    UpdateDismiss,
+    UpdateDownload,
+    UpdateOfficialDownload,
+    UpdatePause,
+    UpdateResume,
+    UpdateDiscard,
+    UpdateAcknowledgeNotice,
+    UpdateInstall,
+    UpdateProxyMode(xmic_app_runtime::update_task::ProxyMode),
+    UpdateSaveProxy,
     DismissOverride,
 }
 #[derive(serde::Deserialize, Clone)]
@@ -111,6 +134,8 @@ mod numeric_input;
 mod numeric_text;
 mod route_presentation;
 mod select_popup;
+mod updates;
+mod url_input;
 #[cfg(test)]
 mod widget_tests;
 use design::{MONO_FONT, NoticeTone, Palette, ShellLayout, UI_FONT, heading_font};
@@ -206,6 +231,16 @@ pub struct Workspace {
     error: Option<String>,
     about_action_error: Option<String>,
     about_visited: bool,
+    updater_inputs: [Entity<url_input::UrlInput>; 3],
+    _updater_input_subscriptions: Vec<Subscription>,
+    updater_addresses_seen: Option<[Option<String>; 3]>,
+    updater_advanced: bool,
+    updater_pending: Option<u64>,
+    updater_banner_receipt: Option<u64>,
+    updater_error: Option<String>,
+    update_banner_open: bool,
+    update_banner_seen: bool,
+    update_banner_painted: Arc<std::sync::atomic::AtomicBool>,
     pending: Option<(u64, bool)>,
     started: Instant,
     trace: xmic_app_runtime::debug_trace::DebugTrace,
@@ -373,6 +408,25 @@ impl Workspace {
             suffix: "dB".into(),
             slider: true,
         });
+        let control_bounds: ControlBounds = Default::default();
+        let updater_inputs = UpdateAddress::ALL.map(|address| {
+            cx.new(|cx| {
+                url_input::UrlInput::new(
+                    address.input_id(),
+                    address.placeholder(),
+                    control_bounds.clone(),
+                    cx,
+                )
+            })
+        });
+        let mut focuses = std::collections::HashMap::new();
+        for (address, input) in UpdateAddress::ALL.into_iter().zip(&updater_inputs) {
+            focuses.insert(address.input_id().into(), input.read(cx).focus.clone());
+        }
+        let updater_input_subscriptions = updater_inputs
+            .iter()
+            .map(|input| cx.observe(input, |_, _, cx| cx.notify()))
+            .collect();
         Self {
             fixture: false,
             fixture_scroll: None,
@@ -389,8 +443,8 @@ impl Workspace {
             trusted_expanded: false,
             override_warning: false,
             scroll: ScrollHandle::new(),
-            focuses: Default::default(),
-            control_bounds: Default::default(),
+            focuses: std::cell::RefCell::new(focuses),
+            control_bounds,
             focus: cx.focus_handle(),
             stage: "aec".into(),
             popup: None,
@@ -405,6 +459,16 @@ impl Workspace {
             error: None,
             about_action_error: None,
             about_visited: false,
+            updater_inputs,
+            _updater_input_subscriptions: updater_input_subscriptions,
+            updater_addresses_seen: None,
+            updater_advanced: false,
+            updater_pending: None,
+            updater_banner_receipt: None,
+            updater_error: None,
+            update_banner_open: false,
+            update_banner_seen: false,
+            update_banner_painted: Default::default(),
             pending: None,
             started: Instant::now(),
             trace: Default::default(),
@@ -503,9 +567,11 @@ impl Workspace {
             command_error: None,
             command_results: Default::default(),
             speech_notice_pending: false,
+            updater: xmic_app_runtime::updater::UpdaterSnapshot::default(),
         });
         self.fixture_scenario();
         self.about_fixture_scenario();
+        self.update_fixture_scenario();
     }
     pub fn fixture_view(&mut self, view: &str, stage: &str) {
         let index = match view {
@@ -672,6 +738,7 @@ impl Workspace {
                 self.trace
                     .observe(&snapshot.engine, self.started.elapsed().as_secs());
             }
+            self.sync_updates(visible, cx);
             if visible {
                 cx.notify();
             }
@@ -712,6 +779,7 @@ impl Workspace {
                 cx.notify();
             }
         }
+        self.sync_updates(visible, cx);
     }
     fn accept_service_snapshot(&mut self, snapshot: ApplicationSnapshot) {
         if self.snapshot.is_none() && self.pending.is_none() {
@@ -1243,6 +1311,22 @@ impl Workspace {
             }
             Action::Refresh => self.send(ApplicationCommand::Refresh, false),
             Action::ExpandTrusted => self.trusted_expanded = !self.trusted_expanded,
+            action @ (Action::UpdateCheck
+            | Action::UpdateCancel
+            | Action::UpdateAdvanced
+            | Action::UpdateStartup(_)
+            | Action::UpdateSaveAddress(_)
+            | Action::UpdateResetAddress(_)
+            | Action::UpdateProxyMode(_)
+            | Action::UpdateSaveProxy
+            | Action::UpdateDownload
+            | Action::UpdateOfficialDownload
+            | Action::UpdatePause
+            | Action::UpdateResume
+            | Action::UpdateDiscard
+            | Action::UpdateAcknowledgeNotice
+            | Action::UpdateInstall
+            | Action::UpdateDismiss) => self.update_action(action, cx),
             Action::DismissOverride => self.override_warning = false,
         }
         cx.notify();
@@ -1343,6 +1427,83 @@ impl Workspace {
         fixture_evidence::icon(name, size, color)
     }
     fn action_disabled(&self, action: &Action) -> bool {
+        let update_mutation = matches!(
+            action,
+            Action::UpdateCheck
+                | Action::UpdateCancel
+                | Action::UpdateStartup(_)
+                | Action::UpdateSaveAddress(_)
+                | Action::UpdateResetAddress(_)
+                | Action::UpdateProxyMode(_)
+                | Action::UpdateSaveProxy
+                | Action::UpdateDownload
+                | Action::UpdateOfficialDownload
+                | Action::UpdatePause
+                | Action::UpdateResume
+                | Action::UpdateDiscard
+                | Action::UpdateAcknowledgeNotice
+                | Action::UpdateInstall
+        );
+        if update_mutation && (self.updater_pending.is_some() || self.snapshot.is_none()) {
+            return true;
+        }
+        let task_phase = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.updater.transfer.task.as_ref())
+            .map(|task| task.phase);
+        if (matches!(
+            action,
+            Action::UpdateDownload | Action::UpdateOfficialDownload
+        ) && matches!(
+            task_phase,
+            Some(
+                xmic_app_runtime::update_task::TransferPhase::Downloading
+                    | xmic_app_runtime::update_task::TransferPhase::Inspecting
+                    | xmic_app_runtime::update_task::TransferPhase::Installing
+                    | xmic_app_runtime::update_task::TransferPhase::Ready
+            )
+        )) || matches!(action, Action::UpdateOfficialDownload)
+            && self.available_update().is_none()
+            || matches!(action, Action::UpdatePause)
+                && !matches!(
+                    task_phase,
+                    Some(
+                        xmic_app_runtime::update_task::TransferPhase::Downloading
+                            | xmic_app_runtime::update_task::TransferPhase::Inspecting
+                    )
+                )
+            || matches!(action, Action::UpdateResume)
+                && !matches!(
+                    task_phase,
+                    Some(
+                        xmic_app_runtime::update_task::TransferPhase::Paused
+                            | xmic_app_runtime::update_task::TransferPhase::Failed
+                    )
+                )
+            || matches!(action, Action::UpdateInstall)
+                && task_phase != Some(xmic_app_runtime::update_task::TransferPhase::Ready)
+            || matches!(action, Action::UpdateDiscard)
+                && matches!(
+                    task_phase,
+                    None | Some(
+                        xmic_app_runtime::update_task::TransferPhase::Downloading
+                            | xmic_app_runtime::update_task::TransferPhase::Inspecting
+                            | xmic_app_runtime::update_task::TransferPhase::Installing
+                    )
+                )
+        {
+            return true;
+        }
+        let checking = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.updater.check.in_flight);
+        if matches!(action, Action::UpdateCheck) && checking
+            || matches!(action, Action::UpdateCancel) && !checking
+        {
+            return true;
+        }
         let data_path = match action {
             Action::Set(path, _)
             | Action::Select(path)
@@ -1538,7 +1699,9 @@ impl Workspace {
         let id = id.into();
         let label = label.into();
         let checked = match &action {
-            Action::Set(_, Value::Bool(next)) | Action::Startup(_, next) => Some(!next),
+            Action::Set(_, Value::Bool(next))
+            | Action::Startup(_, next)
+            | Action::UpdateStartup(next) => Some(!next),
             _ => None,
         };
         if let Some(checked) = checked {
@@ -2597,6 +2760,18 @@ impl Workspace {
                         .rounded_r(px(2.))
                         .bg(rgb(p.accent)),
                 );
+            }
+            if index == 3 && self.available_update().is_some() {
+                button = button.child(fixture_evidence::anchor(
+                    "update-red-dot",
+                    div()
+                        .absolute()
+                        .right(px(if l.compact { 5. } else { 8. }))
+                        .top(px(5.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(p.danger)),
+                ));
             }
             nav = nav.child(button.tooltip(move |_, cx| {
                 cx.new(|_| HelpTooltip {
@@ -3986,6 +4161,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rendered = true;
+        self.sync_updates(false, cx);
         self.numeric_layouts.borrow_mut().clear();
         let notice_generation = self.notice_layouts.borrow_mut().invalidate();
         if !self.notice_can_select(window) {
@@ -4046,6 +4222,16 @@ impl Render for Workspace {
         #[cfg(test)]
         self.record_widget_fixture_frame(window);
         let p = Palette::new(self.dark(window));
+        let updater_disabled = self.updater_pending.is_some() || self.notice.is_some();
+        for input in &self.updater_inputs {
+            input.update(cx, |input, cx| {
+                input.set_palette(p, cx);
+                if input.disabled != updater_disabled {
+                    input.disabled = updater_disabled;
+                    cx.notify();
+                }
+            });
+        }
         self.layout = ShellLayout::new(
             f32::from(window.viewport_size().width),
             f32::from(window.viewport_size().height),
@@ -4194,13 +4380,14 @@ impl Render for Workspace {
             cx.notify();
         }
         let sidebar = self.sidebar(active_index, p, cx);
-        let mut main = div()
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(self.banners(p, cx));
+        let mut main = div().flex_1().h_full().flex().flex_col().min_w_0().child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(self.update_banner(p, cx))
+                .child(self.banners(p, cx)),
+        );
         main = main.child(
             div()
                 .id("page-content")
