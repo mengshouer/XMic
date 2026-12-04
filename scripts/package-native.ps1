@@ -89,7 +89,7 @@ $releaseNotesPath = if ($ReleaseNotesFile) {
 if (-not (Test-Path -LiteralPath $releaseNotesPath -PathType Leaf)) {
   throw "Release notes input is missing: $releaseNotesPath"
 }
-$releaseNotes = Get-Content -LiteralPath $releaseNotesPath -Raw -Encoding utf8
+$releaseNotes = [IO.File]::ReadAllText((Convert-Path -LiteralPath $releaseNotesPath), [Text.Encoding]::UTF8)
 if ([string]::IsNullOrWhiteSpace($releaseNotes)) {
   throw "Release notes input is empty: $releaseNotesPath"
 }

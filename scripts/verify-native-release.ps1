@@ -23,7 +23,7 @@ if ([int]$update.schemaVersion -ne 1) {throw 'Unsupported update manifest schema
 if ([string]$update.version -ne [string]$manifest.version) {throw 'Update manifest version mismatch'}
 if ([string]$update.channel -ne 'stable') {throw 'Update manifest channel must be stable'}
 if ([string]::IsNullOrWhiteSpace([string]$update.publishedAt)) {throw 'Update manifest publishedAt is empty'}
-if ([string]::IsNullOrWhiteSpace([string]$update.releaseNotes)) {throw 'Update manifest releaseNotes is empty'}
+if ($update.releaseNotes -isnot [string] -or [string]::IsNullOrWhiteSpace($update.releaseNotes)) {throw 'Update manifest releaseNotes must be a nonempty string'}
 $packages=@($update.packages)
 if ($packages.Count -ne 3) {throw 'Update manifest must contain installer, standalone and portable packages'}
 $distributions=@($packages | ForEach-Object {[string]$_.distribution})
