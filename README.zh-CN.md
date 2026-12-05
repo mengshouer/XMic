@@ -51,7 +51,7 @@ XMic 不会修改 Windows 默认播放设备或默认麦克风。使用自动播
 | `XMic_x64-portable.zip`             | 便携包。解压后直接运行其中的 `XMic.exe`。  |
 | `XMic_<version>_MPL-2.0-source.zip` | MPL-2.0 依赖对应的 Source Code Form。      |
 
-当前仅发布 x64，界面使用原生 GPUI，不再需要安装 WebView2。所有形态都不会自我更新：Scoop 安装使用 `scoop update`，其他情况手动替换程序文件。
+当前仅发布 x64，界面使用原生 GPUI，不再需要安装 WebView2。可在「关于 → 软件更新」中检查、下载并手动确认安装；不会自动下载安装。Scoop 用户仍可使用 `scoop update`。
 
 ### 替换 DSP 库
 

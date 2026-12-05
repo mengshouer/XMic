@@ -17,7 +17,35 @@ foreach ($name in $manifest.payloads) {
  $hash=(Get-NativeSha256 (Join-Path $release $name))
  if (@($lines | Where-Object {$_ -ceq "$hash  $name"}).Count -ne 1) {throw "Checksum mismatch: $name"}
 }
-$binaryText=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes((Join-Path $release 'XMic.exe')))
+$updatePath=Join-Path $release 'update.json'
+$update=Get-Content $updatePath -Raw -Encoding utf8 | ConvertFrom-Json
+if ([int]$update.schemaVersion -ne 1) {throw 'Unsupported update manifest schema'}
+if ([string]$update.version -ne [string]$manifest.version) {throw 'Update manifest version mismatch'}
+if ([string]$update.channel -ne 'stable') {throw 'Update manifest channel must be stable'}
+if ([string]::IsNullOrWhiteSpace([string]$update.publishedAt)) {throw 'Update manifest publishedAt is empty'}
+if ($update.releaseNotes -isnot [string] -or [string]::IsNullOrWhiteSpace($update.releaseNotes)) {throw 'Update manifest releaseNotes must be a nonempty string'}
+$packages=@($update.packages)
+if ($packages.Count -ne 3) {throw 'Update manifest must contain installer, standalone and portable packages'}
+$distributions=@($packages | ForEach-Object {[string]$_.distribution})
+if (@('installer','standalone','portable' | Where-Object {$_ -notin $distributions}).Count -or $distributions.Count -ne @($distributions | Sort-Object -Unique).Count) {throw 'Update manifest package identities are incomplete or duplicated'}
+$standalone=$packages | Where-Object {$_.distribution -eq 'standalone'} | Select-Object -First 1
+foreach ($package in $packages) {
+ try {$uri=[Uri]$package.url} catch {throw "Invalid update package URL: $($package.distribution)"}
+ if ($uri.Scheme -ne 'https' -or [string]::IsNullOrWhiteSpace($uri.Host)) {throw "Update package URL is not HTTPS: $($package.distribution)"}
+ $name=[IO.Path]::GetFileName($uri.AbsolutePath)
+ if ([string]::IsNullOrWhiteSpace($name) -or $name -notin @($manifest.payloads)) {throw "Update package does not reference a release payload: $($package.distribution)"}
+ $file=Join-Path $release $name
+ $actualSize=[UInt64](Get-Item $file).Length
+ $actualHash=Get-NativeSha256 $file
+ if ([UInt64]$package.size -ne $actualSize -or [string]$package.sha256 -cne $actualHash) {throw "Update package metadata mismatch: $($package.distribution)"}
+ if ([string]$package.url -cne [string]$standalone.url -or [UInt64]$package.size -ne [UInt64]$standalone.size -or [string]$package.sha256 -cne [string]$standalone.sha256) {throw 'Distribution packages must all identify the same XMic executable'}
+}
+if ([IO.Path]::GetFileName(([Uri]$standalone.url).AbsolutePath) -cne 'XMic.exe') {throw 'Update packages must reference XMic.exe'}
+$exeBytes=[IO.File]::ReadAllBytes((Join-Path $release 'XMic.exe'))
+$resourceText=[Text.Encoding]::Unicode.GetString($exeBytes)
+if ($resourceText -notmatch 'XMicUpdateProtocol\0+2\0') {throw 'XMicUpdateProtocol 2 is missing from XMic.exe'}
+$binaryText=[Text.Encoding]::UTF8.GetString($exeBytes)
+
 foreach ($notice in @('LICENSE','THIRD_PARTY_NOTICES.md','artifacts/licenses/CARGO_THIRD_PARTY_NOTICES.txt','artifacts/webrtc/win-x64/WEBRTC_THIRD_PARTY_NOTICES.txt','third-party/licenses/lucide-ISC.txt')) {
  $text=[IO.File]::ReadAllText((Join-Path $root $notice),[Text.Encoding]::UTF8)
  if (-not $binaryText.Contains($text)) {throw "A required notice was not embedded: $notice"}

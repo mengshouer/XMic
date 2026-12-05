@@ -17,3 +17,7 @@ xmic-platform-api = { path = "../platform-api" }
 xmic-platform-windows = { path = "../platform-windows" }
 xmic-rnnoise-dsp = { path = "../rnnoise-dsp" }
 xmic-webrtc-dsp = { path = "../webrtc-dsp" }
+url.workspace = true
+sha2 = "0.10.9"
+getrandom = "0.3.4"
+dunce = "1.0.5"

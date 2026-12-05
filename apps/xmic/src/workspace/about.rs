@@ -1386,6 +1386,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(14.))
+            .child(self.about_updates(p, cx))
             .child(
                 div()
                     .flex_none()

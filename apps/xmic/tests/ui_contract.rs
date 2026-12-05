@@ -32,6 +32,7 @@ fn static_native_labels_resolve_in_both_languages() {
         include_str!("../src/workspace.rs"),
         include_str!("../src/workspace/monitor_routing.rs"),
         include_str!("../src/workspace/about.rs"),
+        include_str!("../src/workspace/updates.rs"),
     ]
     .join("\n");
     for fragment in source.split(".tr(\"").skip(1) {
@@ -86,6 +87,33 @@ fn about_copy_and_notice_titles_resolve_in_both_languages() {
         for language in [&zh, &en] {
             assert!(language["about"]["notices"][id]["title"].is_string());
             assert!(language["about"]["notices"][id]["description"].is_string());
+        }
+    }
+}
+
+#[test]
+fn update_controls_and_status_copy_resolve_in_both_languages() {
+    let (zh, en) = locales();
+    let source = include_str!("../src/workspace/updates.rs");
+    assert!(source.contains("ApplicationCommand::DownloadFromUrl(url)"));
+    assert!(source.contains("ApplicationCommand::DownloadOfficialUpdate"));
+    assert!(!source.contains("mirrorPrefix"));
+    assert!(!source.contains("updater.mirrorLabel"));
+    assert!(!source.contains("{filename}"));
+    for key in source
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|key| key.starts_with("updater.") && !key.ends_with('.') && !key.contains('{'))
+    {
+        for language in [&zh, &en] {
+            let value = key.split('.').fold(language, |value, key| &value[key]);
+            assert!(value.is_string(), "missing update copy: {key}");
+        }
+    }
+    for language in [&zh, &en] {
+        for distribution in ["installer", "standalone", "portable"] {
+            assert!(language["updater"]["distributions"][distribution].is_string());
         }
     }
 }

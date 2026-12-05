@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+  [string]$ReleaseNotesFile = ''
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -79,13 +81,50 @@ if (@($inputs.mplPackages).Count -gt 0) {
   [IO.Compression.ZipFile]::CreateFromDirectory($sourceStage,(Join-Path $release $name),[IO.Compression.CompressionLevel]::Optimal,$false)
   $payloads += $name
 }
-$checksums = foreach ($name in $payloads) {
+$releaseNotesPath = if ($ReleaseNotesFile) {
+  $ReleaseNotesFile
+} else {
+  Join-Path $root 'docs/release-notes.md'
+}
+if (-not (Test-Path -LiteralPath $releaseNotesPath -PathType Leaf)) {
+  throw "Release notes input is missing: $releaseNotesPath"
+}
+$releaseNotes = [IO.File]::ReadAllText((Convert-Path -LiteralPath $releaseNotesPath), [Text.Encoding]::UTF8)
+if ([string]::IsNullOrWhiteSpace($releaseNotes)) {
+  throw "Release notes input is empty: $releaseNotesPath"
+}
+$executableUrl = "https://github.com/mengshouer/XMic/releases/download/v$version/XMic.exe"
+$executableHash = Get-NativeSha256 (Join-Path $release 'XMic.exe')
+$executableSize = [UInt64](Get-Item (Join-Path $release 'XMic.exe')).Length
+$updatePackages = foreach ($distribution in @('installer', 'standalone', 'portable')) {
+  [ordered]@{
+    distribution = $distribution
+    url = $executableUrl
+    sha256 = $executableHash
+    size = $executableSize
+  }
+}
+$update = [ordered]@{
+  schemaVersion = 1
+  version = $version
+  channel = 'stable'
+  publishedAt = [DateTime]::UtcNow.ToString('o')
+  releaseNotes = $releaseNotes
+  packages = $updatePackages
+}
+[IO.File]::WriteAllText(
+  (Join-Path $release 'update.json'),
+  ($update | ConvertTo-Json -Depth 5),
+  [Text.UTF8Encoding]::new($false)
+)
+$releasePayloads = @($payloads + 'update.json')
+$checksums = foreach ($name in $releasePayloads) {
   $file = Join-Path $release $name
   if ((Get-Item $file).Length -eq 0) { throw "Empty payload $name" }
   $hash = (Get-NativeSha256 $file)
   "$hash  $name"
 }
 [IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS.txt'), ($checksums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
-@{ version=$version; payloads=$payloads } | ConvertTo-Json | Set-Content (Join-Path $root 'artifacts/release-manifest.json') -Encoding utf8
+@{ version=$version; payloads=$releasePayloads } | ConvertTo-Json | Set-Content (Join-Path $root 'artifacts/release-manifest.json') -Encoding utf8
 Remove-Item $stage -Recurse -Force
 Write-Output "Prepared native release assets in $release"
