@@ -3,6 +3,10 @@ use super::{ControlBounds, design::Palette};
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
+#[cfg(test)]
+#[path = "url_input_native_tests.rs"]
+mod native_tests;
+
 #[derive(Clone, Default)]
 struct UrlEdit {
     text: String,
@@ -498,7 +502,6 @@ impl Render for UrlInput {
                     return;
                 }
                 if input.edit.marked.is_some() && key != "escape" {
-                    cx.stop_propagation();
                     return;
                 }
                 let modifiers = event.keystroke.modifiers;
@@ -536,6 +539,7 @@ impl Render for UrlInput {
                 ) {
                     input.edit.key(key, modifiers.shift);
                 }
+                // Windows translates unhandled keydowns into native character input.
                 if matches!(
                     key,
                     "enter" | "escape" | "backspace" | "delete" | "left" | "right" | "home" | "end"
@@ -543,9 +547,9 @@ impl Render for UrlInput {
                     && matches!(key, "a" | "c" | "x" | "v"))
                 {
                     window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
             }))
             .child(UrlText(cx.entity()))
     }

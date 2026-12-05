@@ -21,5 +21,8 @@ xmic-engine-protocol = { path = "../../crates/engine-protocol" }
 xmic-platform-api = { path = "../../crates/platform-api" }
 xmic-platform-windows = { path = "../../crates/platform-windows" }
 
+[dev-dependencies]
+windows = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
 [build-dependencies]
 embed-resource = "3.0"
