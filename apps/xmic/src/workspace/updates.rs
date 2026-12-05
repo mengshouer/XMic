@@ -847,7 +847,6 @@ impl Workspace {
                     .child(fixture_evidence::text(self.tr("updater.failedTargets"))),
             );
         }
-        body = body.child(self.direct_file_editor(p, cx));
         body = body.child(self.file_update_editor(p, cx));
         body = body.child(self.button(
             "updater-advanced",
@@ -869,6 +868,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(self.direct_file_editor(p, cx))
                     .child(self.button(
                         "updater-automatic",
                         self.tr("updater.automatic"),

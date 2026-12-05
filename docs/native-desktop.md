@@ -48,11 +48,15 @@ About → Updates keeps two independent paths:
 
 - **Official update** checks the configured stable-release manifest and offers its
   selected package only when a newer eligible version exists.
-- **From link** accepts a complete HTTPS URL to the XMic x64 main executable. It
-  does not need the official manifest, a version template, a mirror prefix or a
-  companion JSON file. The URL can include a query string and need not end in
-  `.exe`; redirects must remain HTTPS. Downloads stream to an isolated cache and
-  can be paused/resumed only when a strong ETag safely identifies the same file.
+- **From link**, inside the default-collapsed **Advanced options**, accepts a
+  complete HTTPS URL to the XMic x64 main executable. It does not need the official
+  manifest, a version template, a mirror prefix or a companion JSON file. The URL
+  can include a query string and need not end in `.exe`; redirects must remain
+  HTTPS. Downloads stream to an isolated cache and can be paused/resumed only
+  when a strong ETag safely identifies the same file.
+
+Existing transfer status, pause/resume and **Restart and install** controls stay
+in the main Updates area when Advanced options are collapsed.
 
 The downloaded file is inspected without executing it. The check validates the
 PE architecture/layout, XMic version resources, update-protocol compatibility,
@@ -62,10 +66,12 @@ default, so a computed hash is only an integrity identifier; it does not prove
 official authorship. A valid Authenticode signature does not by itself identify
 XMic as the publisher. Do not treat a direct link as an official update.
 
-The direct URL is saved only after the user starts a download. Official check
-preferences and candidates remain separate from direct-file task state, so an
-official check failure cannot block or overwrite a direct-link task. No direct
-file downloads or installations occur automatically at startup.
+The direct URL is saved only after the user starts a download and is restored
+when Advanced options are opened, including after application restarts and
+upgrades using the same configuration. Official check preferences and candidates
+remain separate from direct-file task state, so an official check failure cannot
+block or overwrite a direct-link task. No direct file downloads or installations
+occur automatically at startup.
 
 Advanced options retain the startup-check toggle, an optional HTTPS official
 manifest URL, and an update-only proxy mode (System, Direct or an explicit HTTP
