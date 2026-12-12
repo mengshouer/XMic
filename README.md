@@ -6,9 +6,16 @@ XMic is a fully local Windows microphone processing application. It captures aud
 
 Download the latest Windows x64 installer, standalone executable, or portable archive from **[GitHub Releases](https://github.com/mengshouer/XMic/releases/latest)**.
 
-## Screenshot
+## Screenshots
 
-![XMic processing chain](docs/images/xmic-processing-chain-en.png)
+![XMic Console showing simulated signal levels and the active route](docs/images/xmic-console-en.png)
+
+<details>
+<summary>Show AEC3 settings in Processing</summary>
+
+![XMic Processing view with simulated audio data](docs/images/xmic-processing-chain-en.png)
+
+</details>
 
 ## Features
 
@@ -24,7 +31,8 @@ Download the latest Windows x64 installer, standalone executable, or portable ar
 - Falls back as one complete chain during sustained CPU overload and restores processing after load and devices stabilize.
 - Keeps the virtual output inactive while the main switch is Off. A temporary capture-only probe can send one notification per app run after sustained speech is detected; it never forwards microphone audio.
 - Supports background operation from the system tray. DSP controls edit a shared draft and are applied together through one fallback-backed Apply action; Current active route always shows applied settings and actual endpoints, explicitly identifying a resolved default microphone.
-- Provides a responsive Bento workspace with System, Light, and Dark appearance themes, a persistent sidebar live I/O level meter, grouped AEC3 runtime diagnostics, and one-click redacted diagnostics in the About view.
+- The Console shows voice probability, echo attenuation, and the signal path. Select a module to edit its parameters or use its switch to update the draft. Input and output meters and the start/stop button stay visible across all tabs.
+- Supports System, Light, and Dark themes and follows the Windows animation setting. Processing includes AEC3 runtime diagnostics. About lets you copy a redacted diagnostic summary in one click.
 - Offers a zero-audio Debug trace in the About view that records per-second render, raw microphone, post-AEC3, and final output peaks together with stream formats, clock drift, queue depth, dropout events, and automatic findings.
 - Supports launch at sign-in and optional automatic processing after startup.
 - Pauses processing and releases audio devices while Windows is locked, disconnected, or sleeping, then automatically recovers the preserved desired state after the session returns.
