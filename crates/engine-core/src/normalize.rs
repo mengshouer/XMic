@@ -10,6 +10,7 @@ use crate::{DSP_SAMPLES_PER_FRAME, DSP_SAMPLE_RATE_HZ, MAX_RENDER_CHANNELS};
 const MAX_RELATIVE_RATIO: f64 = 1.01;
 const MAX_CLOCK_DRIFT_RATIO: f64 = 1.0002;
 const CLOCK_ESTIMATE_INTERVAL_100NS: u64 = 5_000_000;
+const PHASE_CORRECTION_HORIZON_MS: f64 = 2_000.0;
 const MAX_CLOCK_GAP_100NS: u64 = 500_000;
 const SINC_LENGTH: usize = 64;
 const SINC_OVERSAMPLING: usize = 128;
@@ -69,6 +70,14 @@ pub struct NormalizerMetrics {
     pub current_resample_ratio: f64,
     pub measured_input_rate_hz: Option<f64>,
     pub measured_drift_ppm: Option<f64>,
+    /// Normalized audio timeline minus elapsed QPC time since the active anchor. Positive means ahead.
+    pub normalized_time_error_ms: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct NormalizedTimeAnchor {
+    qpc_position_100ns: u64,
+    output_timeline_frames: f64,
 }
 
 pub struct AdaptiveNormalizer {
@@ -79,6 +88,7 @@ pub struct AdaptiveNormalizer {
     input_scratch: Vec<f32>,
     output_scratch: Vec<f32>,
     clock_anchor: Option<(u64, u64)>,
+    time_anchor: Option<NormalizedTimeAnchor>,
     smoothed_input_rate_hz: Option<f64>,
     metrics: NormalizerMetrics,
 }
@@ -128,6 +138,7 @@ impl AdaptiveNormalizer {
             input_scratch,
             output_scratch,
             clock_anchor: None,
+            time_anchor: None,
             smoothed_input_rate_hz: None,
             metrics: NormalizerMetrics {
                 input_rate_hz,
@@ -151,6 +162,7 @@ impl AdaptiveNormalizer {
                 current_resample_ratio: nominal_ratio,
                 measured_input_rate_hz: None,
                 measured_drift_ppm: None,
+                normalized_time_error_ms: None,
             },
         })
     }
@@ -192,6 +204,7 @@ impl AdaptiveNormalizer {
     ) -> Result<ClockUpdate, NormalizerError> {
         if observation.timestamp_error || observation.qpc_position_100ns == 0 {
             self.clock_anchor = None;
+            self.reset_normalized_time_anchor();
             self.metrics.clock_discontinuities += 1;
             return Ok(ClockUpdate::Stable);
         }
@@ -201,6 +214,7 @@ impl AdaptiveNormalizer {
                 observation.device_position_frames,
                 observation.qpc_position_100ns,
             ));
+            self.update_normalized_time_error(observation.qpc_position_100ns);
             if observation.discontinuity {
                 self.metrics.clock_discontinuities += 1;
                 return Ok(ClockUpdate::Reanchored);
@@ -237,6 +251,7 @@ impl AdaptiveNormalizer {
             );
             return Ok(ClockUpdate::Reanchored);
         }
+        self.update_normalized_time_error(observation.qpc_position_100ns);
         if qpc_delta < CLOCK_ESTIMATE_INTERVAL_100NS || device_delta == 0 {
             return Ok(ClockUpdate::Stable);
         }
@@ -261,9 +276,23 @@ impl AdaptiveNormalizer {
             None => measured_rate,
         };
         self.smoothed_input_rate_hz = Some(smoothed_rate);
+        // When normalized audio runs ahead of QPC, consume more input per output block.
+        // Keep this feedback out of the measured hardware drift.
+        let phase_correction = self
+            .metrics
+            .normalized_time_error_ms
+            .map(|error_ms| {
+                (error_ms / PHASE_CORRECTION_HORIZON_MS).clamp(
+                    1.0 / MAX_CLOCK_DRIFT_RATIO - 1.0,
+                    MAX_CLOCK_DRIFT_RATIO - 1.0,
+                )
+            })
+            .unwrap_or(0.0);
+        let corrected_rate = smoothed_rate * (1.0 + phase_correction);
         let minimum_ratio = self.metrics.nominal_resample_ratio / MAX_CLOCK_DRIFT_RATIO;
         let maximum_ratio = self.metrics.nominal_resample_ratio * MAX_CLOCK_DRIFT_RATIO;
-        let ratio = (DSP_SAMPLE_RATE_HZ as f64 / smoothed_rate).clamp(minimum_ratio, maximum_ratio);
+        let ratio =
+            (DSP_SAMPLE_RATE_HZ as f64 / corrected_rate).clamp(minimum_ratio, maximum_ratio);
         self.resampler
             .set_resample_ratio(ratio, true)
             .map_err(|error| NormalizerError::AdjustRatio(error.to_string()))?;
@@ -348,6 +377,53 @@ impl AdaptiveNormalizer {
         &self.metrics
     }
 
+    // QPC timestamps describe the next packet's first frame. Include all pending input
+    // so that a partially filled resampling block does not look like clock drift.
+    fn normalized_timeline_frames(&self) -> f64 {
+        let input_rate_hz = self
+            .smoothed_input_rate_hz
+            .unwrap_or(f64::from(self.nominal_input_rate_hz));
+        self.metrics.output_frames as f64
+            + self.queue.len_frames() as f64 * DSP_SAMPLE_RATE_HZ as f64 / input_rate_hz
+    }
+
+    fn reset_normalized_time_anchor(&mut self) {
+        self.time_anchor = None;
+        self.metrics.normalized_time_error_ms = None;
+    }
+
+    fn anchor_normalized_time(&mut self, qpc_position_100ns: u64) {
+        if self.metrics.output_blocks == 0 {
+            self.reset_normalized_time_anchor();
+            return;
+        }
+        self.time_anchor = Some(NormalizedTimeAnchor {
+            qpc_position_100ns,
+            output_timeline_frames: self.normalized_timeline_frames(),
+        });
+        self.metrics.normalized_time_error_ms = Some(0.0);
+    }
+
+    fn update_normalized_time_error(&mut self, qpc_position_100ns: u64) {
+        if self.metrics.output_blocks == 0 {
+            self.reset_normalized_time_anchor();
+            return;
+        }
+        let output_timeline_frames = self.normalized_timeline_frames();
+        let Some(anchor) = self.time_anchor else {
+            self.anchor_normalized_time(qpc_position_100ns);
+            return;
+        };
+        let Some(elapsed_100ns) = qpc_position_100ns.checked_sub(anchor.qpc_position_100ns) else {
+            self.anchor_normalized_time(qpc_position_100ns);
+            return;
+        };
+        let expected_frames = elapsed_100ns as f64 * DSP_SAMPLE_RATE_HZ as f64 / 10_000_000.0;
+        let actual_frames = output_timeline_frames - anchor.output_timeline_frames;
+        self.metrics.normalized_time_error_ms =
+            Some((actual_frames - expected_frames) * 1_000.0 / DSP_SAMPLE_RATE_HZ as f64);
+    }
+
     fn update_fill_metrics(&mut self) {
         let fill = self.queue.len_frames();
         self.metrics.queue_fill_frames = fill;
@@ -357,6 +433,7 @@ impl AdaptiveNormalizer {
 
     fn reanchor_clock(&mut self, device_position_frames: u64, qpc_position_100ns: u64) {
         self.clock_anchor = Some((device_position_frames, qpc_position_100ns));
+        self.anchor_normalized_time(qpc_position_100ns);
         self.metrics.clock_discontinuities += 1;
     }
 }
@@ -661,6 +738,146 @@ mod tests {
         assert_eq!(update, ClockUpdate::Stable);
         assert_eq!(normalizer.queue_fill_frames(), DSP_SAMPLES_PER_FRAME);
         assert_eq!(normalizer.metrics().dropped_input_frames, 0);
+        assert_eq!(normalizer.metrics().normalized_time_error_ms, None);
+    }
+
+    #[test]
+    fn normalized_time_error_reanchors_after_timestamp_error_and_elapsed_gap() {
+        let mut normalizer =
+            AdaptiveNormalizer::new(48_000, 1, DEFAULT_QUEUE_CAPACITY_FRAMES).unwrap();
+        let mut block = NormalizedBlock::silence(1).unwrap();
+        for packet in 0..80_u64 {
+            normalizer
+                .observe_clock(ClockObservation {
+                    device_position_frames: packet * DSP_SAMPLES_PER_FRAME as u64,
+                    qpc_position_100ns: 10_000_000 + packet * 100_000,
+                    discontinuity: false,
+                    timestamp_error: false,
+                })
+                .unwrap();
+            normalizer
+                .push_interleaved(&[0.0; DSP_SAMPLES_PER_FRAME])
+                .unwrap();
+            while normalizer.queue_fill_frames() >= normalizer.input_frames_needed() {
+                assert!(normalizer.process_next(&mut block).unwrap());
+            }
+        }
+        assert!(normalizer.metrics().normalized_time_error_ms.is_some());
+
+        normalizer
+            .observe_clock(ClockObservation {
+                device_position_frames: 80 * DSP_SAMPLES_PER_FRAME as u64,
+                qpc_position_100ns: 0,
+                discontinuity: false,
+                timestamp_error: true,
+            })
+            .unwrap();
+        assert_eq!(normalizer.metrics().normalized_time_error_ms, None);
+
+        assert_eq!(
+            normalizer
+                .observe_clock(ClockObservation {
+                    device_position_frames: 80 * DSP_SAMPLES_PER_FRAME as u64,
+                    qpc_position_100ns: 18_000_000,
+                    discontinuity: false,
+                    timestamp_error: false,
+                })
+                .unwrap(),
+            ClockUpdate::Stable
+        );
+        assert_eq!(normalizer.metrics().normalized_time_error_ms, Some(0.0));
+
+        assert_eq!(
+            normalizer
+                .observe_clock(ClockObservation {
+                    device_position_frames: 81 * DSP_SAMPLES_PER_FRAME as u64,
+                    qpc_position_100ns: 28_000_000,
+                    discontinuity: false,
+                    timestamp_error: false,
+                })
+                .unwrap(),
+            ClockUpdate::Reanchored
+        );
+        assert_eq!(normalizer.metrics().normalized_time_error_ms, Some(0.0));
+    }
+
+    fn check_normalized_time(rate: u32, drift_ppm: f64, jitter: impl Fn(u64) -> i64) {
+        let mut normalizer =
+            AdaptiveNormalizer::new(rate, 1, DEFAULT_QUEUE_CAPACITY_FRAMES).unwrap();
+        let mut block = NormalizedBlock::silence(1).unwrap();
+        let packet_frames = rate as usize / 100;
+        let samples = vec![0.0; packet_frames];
+        let mut timing_anchor: Option<(f64, f64)> = None;
+        let mut peak_error_ms = 0.0_f64;
+        let mut final_error_ms = 0.0_f64;
+        // The packet timestamp describes its first frame, before pushing this packet.
+        for packet in 0..=3_000 {
+            let elapsed_ms = packet as f64 * 10.0 / (1.0 + drift_ppm * 1e-6);
+            let qpc = 10_000_000_i64 + (elapsed_ms * 10_000.0).round() as i64 + jitter(packet);
+            let update = normalizer
+                .observe_clock(ClockObservation {
+                    device_position_frames: packet * packet_frames as u64,
+                    qpc_position_100ns: u64::try_from(qpc).unwrap(),
+                    discontinuity: false,
+                    timestamp_error: false,
+                })
+                .unwrap();
+            assert_eq!(update, ClockUpdate::Stable);
+            let output_ms =
+                normalizer.metrics().output_frames as f64 * 1_000.0 / DSP_SAMPLE_RATE_HZ as f64;
+            let queued_ms = normalizer.queue_fill_frames() as f64 * 1_000.0 / f64::from(rate);
+            if normalizer.metrics().output_blocks > 0 {
+                let timeline_ms = output_ms + queued_ms;
+                let reported_error_ms = normalizer
+                    .metrics()
+                    .normalized_time_error_ms
+                    .expect("processed streams expose normalized time error");
+                assert!(
+                    reported_error_ms.abs() < 0.5,
+                    "{rate} Hz, {drift_ppm} ppm, reported error {reported_error_ms} ms"
+                );
+                if let Some((anchor_elapsed_ms, anchor_timeline_ms)) = timing_anchor {
+                    final_error_ms =
+                        timeline_ms - anchor_timeline_ms - (elapsed_ms - anchor_elapsed_ms);
+                    peak_error_ms = peak_error_ms.max(final_error_ms.abs());
+                } else {
+                    timing_anchor = Some((elapsed_ms, timeline_ms));
+                }
+            }
+            let relative_ratio = normalizer.metrics().current_resample_ratio
+                / normalizer.metrics().nominal_resample_ratio;
+            assert!((relative_ratio - 1.0).abs() <= MAX_CLOCK_DRIFT_RATIO - 1.0 + 1e-9);
+            normalizer.push_interleaved(&samples).unwrap();
+            while normalizer.queue_fill_frames() >= normalizer.input_frames_needed() {
+                assert!(normalizer.process_next(&mut block).unwrap());
+            }
+        }
+        assert_eq!(normalizer.metrics().overflow_events, 0);
+        assert!(
+            peak_error_ms < 0.5,
+            "{rate} Hz, {drift_ppm} ppm, peak {peak_error_ms} ms, end {final_error_ms} ms, estimated {:?} ppm",
+            normalizer.metrics().measured_drift_ppm
+        );
+    }
+
+    #[test]
+    fn normalized_time_stays_bounded_across_periodic_timestamp_resets() {
+        // A 0.5 microsecond increment per packet wraps every five seconds.
+        check_normalized_time(48_000, 0.0, |packet| (5 * (packet % 500)) as i64);
+    }
+
+    #[test]
+    fn normalized_time_stays_bounded_with_correlated_timestamp_jitter() {
+        check_normalized_time(48_000, 0.0, |packet| {
+            (2_000.0 * (packet as f64 * 0.07).sin()).round() as i64
+        });
+    }
+
+    #[test]
+    fn normalized_time_tracks_clock_drift_with_alternating_timestamp_jitter() {
+        for (rate, drift) in [(44_100, 100.0), (48_000, -100.0)] {
+            check_normalized_time(rate, drift, |packet| 2_000 * (packet % 2) as i64);
+        }
     }
 
     #[test]

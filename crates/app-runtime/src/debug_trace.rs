@@ -131,7 +131,15 @@ impl DebugTrace {
             .filter(|s| s.metrics.render_peak_dbfs.is_some_and(|v| v > -80.))
             .count();
         let mut result = vec![];
-        if mic >= 3 && render == 0 {
+        let delivery_stalled = self.samples.iter().rev().take(3).all(|s| {
+            s.state == EngineState::Processing
+                && s.aec_enabled
+                && s.metrics.render_peak_dbfs.is_none()
+                && s.metrics.render_queue_blocks > 0
+        });
+        if delivery_stalled {
+            result.push("renderDeliveryStalled");
+        } else if mic >= 3 && render == 0 {
             result.push("noRenderSignal");
         }
         let both: Vec<_> = active
@@ -560,6 +568,28 @@ mod tests {
         }
         assert_eq!(t.findings(), vec!["insufficientData"]);
     }
+    #[test]
+    fn queued_undelivered_references_are_distinct_from_device_silence() {
+        let mut status = EngineStatus::bootstrap(vec![]);
+        status.state = EngineState::Processing;
+        status.metrics.input_peak_dbfs = Some(-25.0);
+        status.metrics.render_queue_blocks = 9;
+        let mut trace = DebugTrace {
+            enabled: true,
+            ..Default::default()
+        };
+        for n in 0..3 {
+            trace.observe(&status, n);
+        }
+        assert_eq!(trace.findings(), vec!["renderDeliveryStalled"]);
+        status.metrics.render_peak_dbfs = Some(-120.0);
+        trace.observe(&status, 3);
+        assert_eq!(trace.findings(), vec!["noRenderSignal"]);
+        status.metrics.render_peak_dbfs = Some(-23.0);
+        trace.observe(&status, 4);
+        assert_eq!(trace.findings(), vec!["healthy"]);
+    }
+
     #[test]
     fn attenuation_hint_needs_known_erle_and_reference_lag_is_separate() {
         let mut status = EngineStatus::bootstrap(vec![]);

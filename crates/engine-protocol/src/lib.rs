@@ -611,11 +611,51 @@ impl PrimaryReason {
     }
 }
 
+/// Inputs and result from the same Gate frame; the outer VAD metric is a window maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VadGateDecision {
+    pub vad_probability: f32,
+    pub speech_vad_active: Option<bool>,
+    pub voice_confirmed: bool,
+    pub hold_remaining_ms: u32,
+}
+
+/// Signal levels and reference delivery for the audio frame used by the Gate's VADs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VadGateAudioFrame {
+    pub input_peak_dbfs: f32,
+    pub aec_output_peak_dbfs: Option<f32>,
+    /// Peak across references delivered for this capture; absent if none were delivered.
+    pub render_peak_dbfs: Option<f32>,
+    /// Capture start minus the latest delivered reference start; absent without valid timestamps.
+    pub render_reference_age_ms: Option<f32>,
+    pub render_frames_delivered: u32,
+}
+
+/// Retained opening evidence from this audio session, available without a Debug timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VadGateOpening {
+    /// One-based processed-block position of the Gate decision, including helper counter baselines.
+    pub processed_blocks: u64,
+    pub decision: VadGateDecision,
+    /// Previous capture frame used by RNNoise; unavailable before a frame in this path exists.
+    pub audio: Option<VadGateAudioFrame>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EngineMetrics {
     pub processed_blocks: u64,
     pub render_underruns: u64,
+    /// References superseded by a newer frame after capture advanced through their missing slots.
+    #[serde(default)]
+    pub render_late_frames_dropped: u64,
+    /// Queued references discarded outside the scheduling window during excessive backlog.
+    #[serde(default)]
+    pub render_backlog_frames_dropped: u64,
     pub render_overflows: u64,
     pub capture_overflows: u64,
     /// Packets the audio driver reported as discontinuous — data it dropped before XMic ever saw it.
@@ -666,6 +706,12 @@ pub struct EngineMetrics {
     pub render_keepalive_active: Option<bool>,
     pub render_drift_ppm: Option<f32>,
     pub capture_drift_ppm: Option<f32>,
+    /// Signed render normalized-time error relative to QPC; positive means the stream is ahead.
+    #[serde(default)]
+    pub render_normalized_time_error_ms: Option<f32>,
+    /// Signed capture normalized-time error relative to QPC; positive means the stream is ahead.
+    #[serde(default)]
+    pub capture_normalized_time_error_ms: Option<f32>,
     pub render_queue_blocks: u32,
     pub capture_queue_blocks: u32,
     pub render_wait_timeouts: u64,
@@ -675,6 +721,10 @@ pub struct EngineMetrics {
     pub vad_probability: Option<f32>,
     pub speech_vad_active: Option<bool>,
     pub vad_gate_open: Option<bool>,
+    #[serde(default)]
+    pub vad_gate_decision: Option<VadGateDecision>,
+    #[serde(default)]
+    pub vad_gate_last_opening: Option<VadGateOpening>,
     pub vad_gate_open_events: u64,
     pub echo_guard_active: Option<bool>,
     pub echo_guard_active_events: u64,
@@ -698,6 +748,8 @@ impl EngineMetrics {
         self.render_keepalive_active = None;
         self.render_drift_ppm = None;
         self.capture_drift_ppm = None;
+        self.render_normalized_time_error_ms = None;
+        self.capture_normalized_time_error_ms = None;
         self.render_queue_blocks = 0;
         self.capture_queue_blocks = 0;
         self.output_queue_depth_ms = 0.0;
@@ -721,6 +773,8 @@ impl EngineMetrics {
         self.vad_probability = None;
         self.speech_vad_active = None;
         self.vad_gate_open = None;
+        self.vad_gate_decision = None;
+        self.vad_gate_last_opening = None;
         self.echo_guard_active = None;
     }
 
@@ -730,16 +784,27 @@ impl EngineMetrics {
         metrics
     }
 
-    /// Adds counters accumulated before a helper process restart while leaving current-session
-    /// gauges untouched. The UI supervisor applies this to every helper status so crash recovery
-    /// cannot make app-lifetime diagnostics move backwards.
+    /// Adds counters accumulated before a helper process restart and offsets the retained Gate
+    /// opening position while leaving current-session signal values untouched. The UI supervisor
+    /// applies this to every helper status so app-lifetime diagnostics cannot move backwards.
     pub fn with_counter_baseline(mut self, baseline: &Self) -> Self {
         self.processed_blocks = self
             .processed_blocks
             .saturating_add(baseline.processed_blocks);
+        if let Some(opening) = &mut self.vad_gate_last_opening {
+            opening.processed_blocks = opening
+                .processed_blocks
+                .saturating_add(baseline.processed_blocks);
+        }
         self.render_underruns = self
             .render_underruns
             .saturating_add(baseline.render_underruns);
+        self.render_late_frames_dropped = self
+            .render_late_frames_dropped
+            .saturating_add(baseline.render_late_frames_dropped);
+        self.render_backlog_frames_dropped = self
+            .render_backlog_frames_dropped
+            .saturating_add(baseline.render_backlog_frames_dropped);
         self.render_overflows = self
             .render_overflows
             .saturating_add(baseline.render_overflows);
@@ -1030,11 +1095,15 @@ mod tests {
     fn helper_counter_baseline_preserves_app_lifetime_totals() {
         let current = EngineMetrics {
             processed_blocks: 5,
+            render_late_frames_dropped: 3,
+            render_backlog_frames_dropped: 6,
             pipeline_latency_ms: 12.0,
             ..EngineMetrics::default()
         };
         let baseline = EngineMetrics {
             processed_blocks: 7,
+            render_late_frames_dropped: 2,
+            render_backlog_frames_dropped: 7,
             dsp_failures: 2,
             pipeline_latency_ms: 99.0,
             ..EngineMetrics::default()
@@ -1043,8 +1112,118 @@ mod tests {
         let merged = current.with_counter_baseline(&baseline);
 
         assert_eq!(merged.processed_blocks, 12);
+        assert_eq!(merged.render_late_frames_dropped, 5);
+        assert_eq!(merged.inactive().render_late_frames_dropped, 5);
+        assert_eq!(merged.inactive().render_backlog_frames_dropped, 13);
         assert_eq!(merged.dsp_failures, 2);
         assert_eq!(merged.pipeline_latency_ms, 12.0);
+    }
+
+    #[test]
+    fn gate_decision_snapshot_survives_serialization_and_clears_when_inactive() {
+        let metrics = EngineMetrics {
+            render_normalized_time_error_ms: Some(2.5),
+            capture_normalized_time_error_ms: Some(-0.75),
+            vad_probability: Some(0.99),
+            vad_gate_open: Some(true),
+            vad_gate_decision: Some(VadGateDecision {
+                vad_probability: 0.1,
+                speech_vad_active: Some(false),
+                voice_confirmed: false,
+                hold_remaining_ms: 100,
+            }),
+            ..EngineMetrics::default()
+        };
+        let value = serde_json::to_value(metrics).unwrap();
+        let decoded: EngineMetrics = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded, metrics);
+        assert_eq!(value["renderNormalizedTimeErrorMs"], 2.5);
+        assert_eq!(value["captureNormalizedTimeErrorMs"], -0.75);
+        assert_eq!(value["vadGateDecision"]["vadProbability"], 0.1_f32);
+        assert_eq!(value["vadGateDecision"]["holdRemainingMs"], 100);
+        assert_ne!(
+            decoded.vad_probability,
+            decoded.vad_gate_decision.map(|d| d.vad_probability)
+        );
+        assert_eq!(decoded.inactive().vad_gate_decision, None);
+        assert_eq!(decoded.inactive().render_normalized_time_error_ms, None);
+        assert_eq!(decoded.inactive().capture_normalized_time_error_ms, None);
+
+        let mut missing_snapshot = value;
+        missing_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("vadGateDecision");
+        missing_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("renderLateFramesDropped");
+        missing_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("renderBacklogFramesDropped");
+        missing_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("renderNormalizedTimeErrorMs");
+        missing_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("captureNormalizedTimeErrorMs");
+        missing_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("vadGateLastOpening");
+        let decoded: EngineMetrics = serde_json::from_value(missing_snapshot).unwrap();
+        assert_eq!(decoded.render_late_frames_dropped, 0);
+        assert_eq!(decoded.render_backlog_frames_dropped, 0);
+        assert_eq!(decoded.render_normalized_time_error_ms, None);
+        assert_eq!(decoded.capture_normalized_time_error_ms, None);
+        assert_eq!(decoded.vad_gate_decision, None);
+        assert_eq!(decoded.vad_gate_last_opening, None);
+    }
+
+    #[test]
+    fn gate_opening_survives_copy_after_close_and_tracks_helper_lifetime() {
+        let opening = VadGateOpening {
+            processed_blocks: 40,
+            decision: VadGateDecision {
+                vad_probability: 0.95,
+                speech_vad_active: Some(true),
+                voice_confirmed: true,
+                hold_remaining_ms: 300,
+            },
+            audio: Some(VadGateAudioFrame {
+                input_peak_dbfs: -20.0,
+                aec_output_peak_dbfs: Some(-21.0),
+                render_peak_dbfs: Some(-10.0),
+                render_reference_age_ms: Some(2.2),
+                render_frames_delivered: 1,
+            }),
+        };
+        let metrics = EngineMetrics {
+            processed_blocks: 100,
+            vad_gate_open: Some(false),
+            vad_gate_last_opening: Some(opening),
+            ..EngineMetrics::default()
+        };
+        let decoded: EngineMetrics =
+            serde_json::from_value(serde_json::to_value(metrics).unwrap()).unwrap();
+        assert_eq!(decoded, metrics);
+        let merged = decoded.with_counter_baseline(&EngineMetrics {
+            processed_blocks: 500,
+            ..EngineMetrics::default()
+        });
+        assert_eq!(merged.processed_blocks, 600);
+        assert_eq!(merged.vad_gate_last_opening.unwrap().processed_blocks, 540);
+        assert_eq!(merged.vad_gate_last_opening.unwrap().audio, opening.audio);
+        assert_eq!(merged.inactive().vad_gate_last_opening, None);
+        assert_eq!(
+            EngineMetrics::default()
+                .with_counter_baseline(&metrics)
+                .vad_gate_last_opening,
+            None
+        );
     }
 
     #[test]

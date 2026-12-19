@@ -41,8 +41,8 @@ use crate::{
 
 const SOURCE_RING_BLOCKS: usize = 32;
 const EVENT_WAIT_MS: u32 = 100;
-/// Packet timestamps beyond this age are treated as driver noise rather than real latency.
-const MAX_CAPTURE_PACKET_LAG_100NS: u64 = 5_000_000;
+/// Reject packet clocks too old to use for device latency or stream alignment.
+const MAX_PACKET_LAG_100NS: u64 = 5_000_000;
 const MAX_TIMELINE_DRIFT_100NS: u64 = 500_000;
 /// Missing audio between two consecutive packets below this threshold is normal timestamp jitter;
 /// anything larger means the driver dropped frames without telling us.
@@ -86,6 +86,8 @@ pub struct SourceCountersSnapshot {
     pub capture_packet_lag_100ns: u64,
     pub render_drift_ppm_bits: u32,
     pub capture_drift_ppm_bits: u32,
+    pub render_time_error_ms_bits: u32,
+    pub capture_time_error_ms_bits: u32,
 }
 
 impl Default for SourceCountersSnapshot {
@@ -104,6 +106,8 @@ impl Default for SourceCountersSnapshot {
             capture_packet_lag_100ns: 0,
             render_drift_ppm_bits: f32::NAN.to_bits(),
             capture_drift_ppm_bits: f32::NAN.to_bits(),
+            render_time_error_ms_bits: f32::NAN.to_bits(),
+            capture_time_error_ms_bits: f32::NAN.to_bits(),
         }
     }
 }
@@ -115,6 +119,14 @@ impl SourceCountersSnapshot {
 
     pub fn capture_drift_ppm(&self) -> Option<f32> {
         decode_optional_f32(self.capture_drift_ppm_bits)
+    }
+
+    pub fn render_time_error_ms(&self) -> Option<f32> {
+        decode_optional_f32(self.render_time_error_ms_bits)
+    }
+
+    pub fn capture_time_error_ms(&self) -> Option<f32> {
+        decode_optional_f32(self.capture_time_error_ms_bits)
     }
 }
 
@@ -132,6 +144,8 @@ struct SourceCounters {
     capture_packet_lag_100ns: AtomicU64,
     render_drift_ppm_bits: AtomicU32,
     capture_drift_ppm_bits: AtomicU32,
+    render_time_error_ms_bits: AtomicU32,
+    capture_time_error_ms_bits: AtomicU32,
 }
 
 impl Default for SourceCounters {
@@ -150,6 +164,8 @@ impl Default for SourceCounters {
             capture_packet_lag_100ns: AtomicU64::new(0),
             render_drift_ppm_bits: AtomicU32::new(f32::NAN.to_bits()),
             capture_drift_ppm_bits: AtomicU32::new(f32::NAN.to_bits()),
+            render_time_error_ms_bits: AtomicU32::new(f32::NAN.to_bits()),
+            capture_time_error_ms_bits: AtomicU32::new(f32::NAN.to_bits()),
         }
     }
 }
@@ -170,6 +186,8 @@ impl SourceCounters {
             capture_packet_lag_100ns: self.capture_packet_lag_100ns.load(Ordering::Relaxed),
             render_drift_ppm_bits: self.render_drift_ppm_bits.load(Ordering::Relaxed),
             capture_drift_ppm_bits: self.capture_drift_ppm_bits.load(Ordering::Relaxed),
+            render_time_error_ms_bits: self.render_time_error_ms_bits.load(Ordering::Relaxed),
+            capture_time_error_ms_bits: self.capture_time_error_ms_bits.load(Ordering::Relaxed),
         }
     }
 
@@ -184,14 +202,28 @@ impl SourceCounters {
         self.render_keepalive_started.store(true, Ordering::Release);
     }
 
-    fn observe_drift_ppm(&self, is_render: bool, drift_ppm: Option<f64>) {
-        let bits = drift_ppm
+    fn observe_timing_metrics(
+        &self,
+        flow: DataFlow,
+        drift_ppm: Option<f64>,
+        time_error_ms: Option<f64>,
+    ) {
+        let drift_bits = drift_ppm
             .map(|value| (value as f32).to_bits())
             .unwrap_or(f32::NAN.to_bits());
-        if is_render {
-            self.render_drift_ppm_bits.store(bits, Ordering::Relaxed);
+        let time_error_bits = time_error_ms
+            .map(|value| (value as f32).to_bits())
+            .unwrap_or(f32::NAN.to_bits());
+        if flow == DataFlow::Render {
+            self.render_drift_ppm_bits
+                .store(drift_bits, Ordering::Relaxed);
+            self.render_time_error_ms_bits
+                .store(time_error_bits, Ordering::Relaxed);
         } else {
-            self.capture_drift_ppm_bits.store(bits, Ordering::Relaxed);
+            self.capture_drift_ppm_bits
+                .store(drift_bits, Ordering::Relaxed);
+            self.capture_time_error_ms_bits
+                .store(time_error_bits, Ordering::Relaxed);
         }
     }
 }
@@ -199,6 +231,15 @@ impl SourceCounters {
 fn decode_optional_f32(bits: u32) -> Option<f32> {
     let value = f32::from_bits(bits);
     value.is_finite().then_some(value)
+}
+
+// An unflagged outlier can otherwise anchor every normalized frame to a distant QPC.
+// Leave room for device lead and scheduling jitter. Zero means a clock is unavailable.
+fn packet_timestamp_out_of_range(packet: u64, now: u64) -> bool {
+    packet != 0
+        && now != 0
+        && (packet.saturating_sub(now) > MAX_TIMELINE_DRIFT_100NS
+            || now.saturating_sub(packet) > MAX_PACKET_LAG_100NS)
 }
 
 fn packet_gap_is_missing_audio(
@@ -951,7 +992,9 @@ fn process_source_packet(
         .map_interleaved(decoded, &mut prepared.mapped[..mapped_samples])
         .map_err(|error| PlatformError::Operation(format!("map source packet: {error}")))?;
     let raw_discontinuity = flag_is_set(flags, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32);
-    let timestamp_error = flag_is_set(flags, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32);
+    let now_100ns = prepared.clock.now_100ns();
+    let timestamp_error = flag_is_set(flags, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32)
+        || packet_timestamp_out_of_range(qpc_position, now_100ns);
     let is_first_packet = !prepared.received_packet;
     let is_render_idle_resume =
         matches!(prepared.producer, FrameProducer::Render(_)) && prepared.idle_since_last_packet;
@@ -988,19 +1031,24 @@ fn process_source_packet(
         .saturating_add(frame_count as u64);
     prepared.received_packet = true;
     prepared.idle_since_last_packet = false;
-    observe_capture_packet_lag(prepared, qpc_position, timestamp_error);
-    let clock_update = prepared
-        .normalizer
-        .observe_clock(ClockObservation {
+    if valid_timestamp
+        && matches!(prepared.producer, FrameProducer::Capture(_))
+        && now_100ns > qpc_position
+    {
+        prepared
+            .counters
+            .observe_capture_packet_lag(now_100ns - qpc_position);
+    }
+    let clock_update = prepared.timeline.observe_clock(
+        &mut prepared.normalizer,
+        ClockObservation {
             device_position_frames: effective_device_position,
             qpc_position_100ns: qpc_position,
             discontinuity: raw_discontinuity && !is_first_packet,
             timestamp_error,
-        })
-        .map_err(|error| PlatformError::Operation(format!("observe source clock: {error}")))?;
-    if clock_update == ClockUpdate::Reanchored {
-        prepared.timeline.reset();
-    }
+        },
+        now_100ns.saturating_sub(packet_duration_100ns),
+    )?;
     // Count what the user can actually lose: a hole in the device timeline, or a driver-reported
     // discontinuity that also moved the clock anchor. A driver that sets the flag on every healthy
     // packet (some loopback drivers do) therefore stays out of the counter.
@@ -1015,26 +1063,14 @@ fn process_source_packet(
             .data_discontinuities
             .fetch_add(1, Ordering::Relaxed);
     }
-    prepared.counters.observe_drift_ppm(
-        matches!(prepared.producer, FrameProducer::Render(_)),
+    prepared.counters.observe_timing_metrics(
+        match &prepared.producer {
+            FrameProducer::Render(_) => DataFlow::Render,
+            FrameProducer::Capture(_) => DataFlow::Capture,
+        },
         prepared.normalizer.metrics().measured_drift_ppm,
+        prepared.normalizer.metrics().normalized_time_error_ms,
     );
-    let queued_input_frames = prepared.normalizer.queue_fill_frames();
-    if !timestamp_error && qpc_position != 0 {
-        prepared.timeline.observe_packet(
-            effective_device_position,
-            qpc_position,
-            prepared.format.sample_rate_hz,
-            queued_input_frames,
-        );
-    } else if prepared.timeline.needs_anchor() {
-        prepared.timeline.observe_packet(
-            effective_device_position,
-            prepared.clock.now_100ns(),
-            prepared.format.sample_rate_hz,
-            queued_input_frames,
-        );
-    }
     prepared
         .normalizer
         .push_interleaved(&prepared.mapped[..mapped_samples])
@@ -1054,29 +1090,6 @@ fn process_source_packet(
         push_normalized(prepared, timestamp);
     }
     Ok(())
-}
-
-/// Measures how stale the packet already is when the capture worker receives it. The render loopback
-/// stream shares these counters but only the microphone path feeds the DSP, so it is skipped.
-fn observe_capture_packet_lag(
-    prepared: &PreparedSource,
-    qpc_position_100ns: u64,
-    timestamp_error: bool,
-) {
-    if !matches!(prepared.producer, FrameProducer::Capture(_))
-        || timestamp_error
-        || qpc_position_100ns == 0
-    {
-        return;
-    }
-    let now_100ns = prepared.clock.now_100ns();
-    if now_100ns <= qpc_position_100ns {
-        return;
-    }
-    let lag_100ns = now_100ns - qpc_position_100ns;
-    if lag_100ns <= MAX_CAPTURE_PACKET_LAG_100NS {
-        prepared.counters.observe_capture_packet_lag(lag_100ns);
-    }
 }
 
 fn push_normalized(prepared: &mut PreparedSource, timestamp: FrameTimestamp) {
@@ -1138,8 +1151,37 @@ impl OutputTimeline {
         *self = Self::default();
     }
 
-    fn needs_anchor(&self) -> bool {
-        self.anchor_qpc_100ns.is_none()
+    fn observe_clock(
+        &mut self,
+        normalizer: &mut AdaptiveNormalizer,
+        observation: ClockObservation,
+        estimated_start_100ns: u64,
+    ) -> Result<ClockUpdate, PlatformError> {
+        let update = normalizer
+            .observe_clock(observation)
+            .map_err(|error| PlatformError::Operation(format!("observe source clock: {error}")))?;
+        let clock_anchor_exists = self.anchor_qpc_100ns.is_some();
+        if update == ClockUpdate::Reanchored {
+            self.reset();
+        }
+        let timestamp_valid = !observation.timestamp_error && observation.qpc_position_100ns != 0;
+        // Once anchored, keep packet cadence through invalid timestamp batches. Arrival time
+        // identifies the initial position only; repeated burst-time estimates can move backward.
+        if !timestamp_valid && clock_anchor_exists && update != ClockUpdate::Reanchored {
+            return Ok(update);
+        }
+        let packet_start = if timestamp_valid {
+            observation.qpc_position_100ns
+        } else {
+            estimated_start_100ns
+        };
+        self.observe_packet(
+            observation.device_position_frames,
+            packet_start,
+            normalizer.metrics().input_rate_hz,
+            normalizer.queue_fill_frames(),
+        );
+        Ok(update)
     }
 
     fn observe_packet(
@@ -1198,6 +1240,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_timing_metrics_preserve_signed_time_error_per_stream() {
+        let counters = SourceCounters::default();
+        counters.observe_timing_metrics(DataFlow::Render, Some(12.5), Some(-1.25));
+        counters.observe_timing_metrics(DataFlow::Capture, Some(-8.0), Some(0.75));
+
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.render_drift_ppm(), Some(12.5));
+        assert_eq!(snapshot.capture_drift_ppm(), Some(-8.0));
+        assert_eq!(snapshot.render_time_error_ms(), Some(-1.25));
+        assert_eq!(snapshot.capture_time_error_ms(), Some(0.75));
+
+        counters.observe_timing_metrics(DataFlow::Capture, None, None);
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.capture_drift_ppm(), None);
+        assert_eq!(snapshot.capture_time_error_ms(), None);
+        assert_eq!(snapshot.render_time_error_ms(), Some(-1.25));
+    }
+
+    #[test]
     fn joining_source_workers_does_not_detach_after_an_earlier_panic() {
         let completed = Arc::new(AtomicBool::new(false));
         let worker_completed = Arc::clone(&completed);
@@ -1211,6 +1272,75 @@ mod tests {
 
         assert!(join_source_workers(workers).is_err());
         assert!(completed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn packet_clock_validation_allows_jitter_and_handles_missing_clocks() {
+        let now = 10_000_000;
+        assert!(!packet_timestamp_out_of_range(
+            now + MAX_TIMELINE_DRIFT_100NS,
+            now
+        ));
+        assert!(!packet_timestamp_out_of_range(
+            now - MAX_PACKET_LAG_100NS,
+            now
+        ));
+        assert!(packet_timestamp_out_of_range(
+            now - MAX_PACKET_LAG_100NS - 1,
+            now
+        ));
+        assert!(packet_timestamp_out_of_range(u64::MAX, now));
+        assert!(!packet_timestamp_out_of_range(now, 0));
+        assert!(!packet_timestamp_out_of_range(0, now));
+    }
+
+    #[test]
+    fn invalid_packet_clock_bursts_preserve_normalized_audio_and_ten_ms_cadence() {
+        let mut timeline = OutputTimeline::default();
+        let mut normalizer =
+            AdaptiveNormalizer::new(48_000, 2, DEFAULT_QUEUE_CAPACITY_FRAMES).unwrap();
+        let mut block = NormalizedBlock::silence(2).unwrap();
+        let start = 1_000_000_000;
+        let duration = 100_000;
+        let mut delivered = 0;
+        for packet in 0..1_200 {
+            let actual = start + packet * duration;
+            let burst_packet = (200..=220).contains(&packet);
+            let now = if burst_packet {
+                start + 221 * duration
+            } else {
+                actual + duration + (packet % 3) * 1_000
+            };
+            let qpc = match packet {
+                0 | 40 | 100..=1_100 => actual + 600_000_000,
+                80 => actual - 600_000_000,
+                _ => actual,
+            };
+            let observation = ClockObservation {
+                device_position_frames: packet * 480,
+                qpc_position_100ns: qpc,
+                discontinuity: false,
+                timestamp_error: burst_packet || packet_timestamp_out_of_range(qpc, now),
+            };
+            let update = timeline
+                .observe_clock(&mut normalizer, observation, now - duration)
+                .unwrap();
+            assert_eq!(update, ClockUpdate::Stable);
+            normalizer
+                .push_interleaved(&[0.25; 2 * DSP_SAMPLES_PER_FRAME])
+                .unwrap();
+            while normalizer.queue_fill_frames() >= normalizer.input_frames_needed() {
+                assert!(normalizer.process_next(&mut block).unwrap());
+                assert_eq!(
+                    timeline.next_timestamp().qpc_position_100ns,
+                    start + delivered * duration
+                );
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 1_199);
+        assert_eq!(normalizer.metrics().dropped_input_frames, 0);
+        assert_eq!(normalizer.metrics().measured_drift_ppm, Some(0.0));
     }
 
     #[test]

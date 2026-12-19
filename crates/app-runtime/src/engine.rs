@@ -17,7 +17,8 @@ use xmic_engine_protocol::{
     ActiveRoute, ConfigurationIssue, DegradedOutput,
     DelayCalibrationState as ProtocolDelayCalibrationState, DspLibraryValidation, EngineMetrics,
     EngineOutput, EngineSettings, EngineState, HelperStatus, NotificationProbePermit,
-    PrimaryReason, PrimaryReasonCode, ProcessingLoadMode, DSP_ABI_VERSION,
+    PrimaryReason, PrimaryReasonCode, ProcessingLoadMode, VadGateAudioFrame, VadGateDecision,
+    DSP_ABI_VERSION,
 };
 use xmic_engine_runtime::{processing_latency_frames, DspProcessor, DspProcessorError};
 use xmic_platform_api::{AudioPlatform, DataFlow, EndpointDescriptor, PlatformError};
@@ -39,8 +40,11 @@ use crate::{
 };
 
 mod load;
+#[cfg(test)]
+mod render_reference_tests;
 mod telemetry;
 mod topology;
+mod vad_gate_diagnostics;
 
 use load::{ProcessingHistogram, ProcessingOverloadController, PROCESSING_BUDGET_US};
 use telemetry::{
@@ -48,6 +52,7 @@ use telemetry::{
     TelemetryReceiver,
 };
 use topology::{validate_capture_output_topology, validate_physical_capture, validate_topology};
+use vad_gate_diagnostics::VadGateDiagnostics;
 
 const _: () = assert!(DSP_ABI_VERSION == WEBRTC_ABI_VERSION);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,6 +60,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const AEC_CONVERGENCE_TIME: Duration = Duration::from_secs(2);
 const STATUS_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const ECHO_PATH_RESET_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_RENDER_LEAD_BLOCKS: usize = 8;
+const TARGET_RENDER_LEAD_BLOCKS: usize = 2;
 const QPC_UNITS_PER_MILLISECOND: f32 = 10_000.0;
 
 pub struct RealtimeEngineController {
@@ -1485,10 +1492,11 @@ impl RealtimeSession {
         metrics.processing_load_mode = ProcessingLoadMode::Full;
         let counter_baseline =
             MetricBaseline::new(&metrics, &self.source.counters(), &self.output.counters());
-        let mut gate_was_open = false;
+        let mut gate_diagnostics = VadGateDiagnostics::default();
         let mut echo_guard_was_active = false;
         let mut nearend_candidate_was_active = false;
         let mut host_delay_estimator = HostDelayEstimator::default();
+        let mut render_references = RenderReferenceScheduler::default();
         let mut window = StatusWindow::new(Instant::now());
         let mut overload = ProcessingOverloadController::new();
         let mut echo_path_reset = EchoPathResetLimiter::default();
@@ -1523,6 +1531,13 @@ impl RealtimeSession {
             };
             let processing_started = Instant::now();
             let input_peak_dbfs = peak_dbfs(&capture.samples);
+            let mut gate_audio = VadGateAudioFrame {
+                input_peak_dbfs,
+                aec_output_peak_dbfs: None,
+                render_peak_dbfs: None,
+                render_reference_age_ms: None,
+                render_frames_delivered: 0,
+            };
             window.observe_input_peak(input_peak_dbfs);
             metrics.input_clipped_samples = metrics
                 .input_clipped_samples
@@ -1530,28 +1545,56 @@ impl RealtimeSession {
 
             let mut host_delay_observation = host_delay_estimator.current();
             if self.aec_enabled {
-                let render_sample_count = DSP_SAMPLES_PER_FRAME * self.source.render_channels();
+                let render_channels = self.source.render_channels();
+                let render_sample_count = DSP_SAMPLES_PER_FRAME * render_channels;
+                let capture_queued = self.source.capture_queue_blocks();
+                let render_queued = self.source.render_queue_blocks();
+                window.observe_render_backlog(render_queued);
+                let dropped = render_references.begin_capture(
+                    capture.timestamp.qpc_position_100ns,
+                    render_queued,
+                    capture_queued,
+                    || self.source.pop_render(),
+                );
+                metrics.render_backlog_frames_dropped = metrics
+                    .render_backlog_frames_dropped
+                    .saturating_add(dropped);
+
                 let mut latest_render_qpc_position_100ns = None;
-                window.observe_render_backlog(self.source.render_queue_blocks());
-                if let Some(render) = self.source.pop_render() {
-                    interleave_render(&render, &mut interleaved_render);
-                    latest_render_qpc_position_100ns = Some(render.timestamp.qpc_position_100ns);
-                } else {
-                    metrics.render_underruns = metrics.render_underruns.saturating_add(1);
-                    interleaved_render[..render_sample_count].fill(0.0);
-                }
-                window.observe_render_peak(peak_dbfs(&interleaved_render[..render_sample_count]));
-                if let Err(error) = self
-                    .processor
-                    .process_render(&interleaved_render[..render_sample_count])
-                {
-                    self.refresh_metrics(&mut metrics, &counter_baseline, &mut window);
-                    return SessionExit::FallbackRequired {
-                        failure: RealtimeFailure::ProcessRender(error),
-                        metrics,
-                    };
+                while let RenderReferenceStep::Ready(selected_qpc) = render_references.prepare_next(
+                    || self.source.pop_render(),
+                    capture.timestamp.qpc_position_100ns,
+                    &mut interleaved_render,
+                    &mut metrics.render_underruns,
+                    &mut metrics.render_late_frames_dropped,
+                ) {
+                    latest_render_qpc_position_100ns = Some(selected_qpc);
+                    let render_peak_dbfs = peak_dbfs(&interleaved_render[..render_sample_count]);
+                    window.observe_render_peak(render_peak_dbfs);
+                    gate_audio.render_peak_dbfs =
+                        max_level(gate_audio.render_peak_dbfs, render_peak_dbfs);
+                    gate_audio.render_frames_delivered =
+                        gate_audio.render_frames_delivered.saturating_add(1);
+                    if let Err(error) = self
+                        .processor
+                        .process_render(&interleaved_render[..render_sample_count])
+                    {
+                        self.refresh_metrics(&mut metrics, &counter_baseline, &mut window);
+                        return SessionExit::FallbackRequired {
+                            failure: RealtimeFailure::ProcessRender(error),
+                            metrics,
+                        };
+                    }
                 }
                 if let Some(render_qpc_position_100ns) = latest_render_qpc_position_100ns {
+                    gate_audio.render_reference_age_ms = (render_qpc_position_100ns != 0
+                        && capture.timestamp.qpc_position_100ns != 0)
+                        .then(|| {
+                            (capture.timestamp.qpc_position_100ns as i128
+                                - render_qpc_position_100ns as i128)
+                                as f32
+                                / QPC_UNITS_PER_MILLISECOND
+                        });
                     host_delay_observation = host_delay_estimator.observe(
                         capture.timestamp.qpc_position_100ns,
                         render_qpc_position_100ns,
@@ -1570,15 +1613,21 @@ impl RealtimeSession {
                             metrics,
                         };
                     }
-                    if let Err(error) = self
-                        .processor
-                        .process_render(&interleaved_render[..render_sample_count])
-                    {
-                        self.refresh_metrics(&mut metrics, &counter_baseline, &mut window);
-                        return SessionExit::FallbackRequired {
-                            failure: RealtimeFailure::RenderAfterReset(error),
-                            metrics,
-                        };
+                    gate_diagnostics.reset(&mut metrics);
+                    if render_references.capture_has_reference {
+                        gate_audio.render_peak_dbfs =
+                            Some(peak_dbfs(&interleaved_render[..render_sample_count]));
+                        gate_audio.render_frames_delivered = 1;
+                        if let Err(error) = self
+                            .processor
+                            .process_render(&interleaved_render[..render_sample_count])
+                        {
+                            self.refresh_metrics(&mut metrics, &counter_baseline, &mut window);
+                            return SessionExit::FallbackRequired {
+                                failure: RealtimeFailure::RenderAfterReset(error),
+                                metrics,
+                            };
+                        }
                     }
                     recovery_mute_until = Some(Instant::now() + AEC_CONVERGENCE_TIME);
                 }
@@ -1600,7 +1649,9 @@ impl RealtimeSession {
                 }
             };
             if self.aec_enabled {
-                window.observe_aec_output_peak(peak_dbfs(self.processor.aec_output()));
+                let aec_output_peak_dbfs = peak_dbfs(self.processor.aec_output());
+                window.observe_aec_output_peak(aec_output_peak_dbfs);
+                gate_audio.aec_output_peak_dbfs = Some(aec_output_peak_dbfs);
             }
             metrics.limiter_limited_samples = metrics
                 .limiter_limited_samples
@@ -1609,12 +1660,21 @@ impl RealtimeSession {
             metrics.vad_probability = Some(frame_metrics.vad_probability);
             metrics.speech_vad_active = frame_metrics.speech_vad_active;
             metrics.vad_gate_open = Some(frame_metrics.gate_open);
+            if self.vad_gate_enabled {
+                gate_diagnostics.observe(
+                    &mut metrics,
+                    frame_metrics.gate_open,
+                    VadGateDecision {
+                        vad_probability: frame_metrics.gate_vad_probability,
+                        speech_vad_active: frame_metrics.speech_vad_active,
+                        voice_confirmed: frame_metrics.gate_voice_confirmed,
+                        hold_remaining_ms: frame_metrics.gate_hold_remaining_ms,
+                    },
+                    gate_audio,
+                );
+            }
             metrics.aec_residual_echo_likelihood = frame_metrics.residual_echo_likelihood;
             metrics.aec_attenuation_db = frame_metrics.aec_attenuation_db;
-            if self.vad_gate_enabled && frame_metrics.gate_open && !gate_was_open {
-                metrics.vad_gate_open_events = metrics.vad_gate_open_events.saturating_add(1);
-            }
-            gate_was_open = frame_metrics.gate_open;
             if frame_metrics.aec_attenuation_db.is_some() {
                 metrics.echo_guard_active = Some(frame_metrics.echo_guard_active);
                 if frame_metrics.echo_guard_active && !echo_guard_was_active {
@@ -1729,7 +1789,7 @@ impl RealtimeSession {
             counter_baseline,
             window,
         );
-        metrics.render_peak_dbfs = window.take_render_peak();
+        window.publish_render_metrics(metrics);
         metrics.input_peak_dbfs = window.take_input_peak();
         metrics.aec_output_peak_dbfs = window.take_aec_output_peak();
         metrics.output_peak_dbfs = window.take_output_peak();
@@ -2242,9 +2302,7 @@ impl FallbackSession {
             counter_baseline,
             window,
         );
-        metrics.render_peak_dbfs = None;
         metrics.input_peak_dbfs = window.take_input_peak();
-        metrics.aec_output_peak_dbfs = None;
         metrics.output_peak_dbfs = window.take_output_peak();
         clear_dsp_metrics(metrics);
     }
@@ -2375,6 +2433,196 @@ fn degraded_frame_output(
         DegradedOutput::Raw => (EngineOutput::Raw, *raw_capture),
         DegradedOutput::Silence => (EngineOutput::Silence, [0.0; DSP_SAMPLES_PER_FRAME]),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RenderReferenceStep {
+    Ready(u64),
+    Complete,
+}
+
+const REFERENCE_FRAME_TICKS: u64 = DSP_FRAME_DURATION_MS as u64 * 10_000;
+// Extend AEC3's history for short paths only when the successor is consistently queued.
+// A second 10 ms step is possible if the first leaves at most 5 ms of lead.
+const MAX_REFERENCE_LEAD_TICKS: u64 = REFERENCE_FRAME_TICKS * 3 / 2;
+const STABLE_SUCCESSOR_FRAMES: u8 = 32;
+
+#[derive(Default)]
+struct RenderReferenceScheduler {
+    pending: Option<RenderFrame>,
+    capture_has_reference: bool,
+    capture_complete: bool,
+    latest_reference_qpc_100ns: Option<u64>,
+    paired_capture_qpc_100ns: u64,
+    consecutive_successors: u8,
+    unavailable_reference_slots: u64,
+}
+
+impl RenderReferenceScheduler {
+    fn begin_capture(
+        &mut self,
+        capture_qpc: u64,
+        render_queued: usize,
+        capture_queued: usize,
+        mut pop_render: impl FnMut() -> Option<RenderFrame>,
+    ) -> u64 {
+        self.capture_has_reference = false;
+        self.capture_complete = false;
+        // The retained frame is the head of the same FIFO. A burst may include the
+        // current reference and its successors, so depth alone cannot justify a drop.
+        let queued = render_queued + usize::from(self.pending.is_some());
+        let lead = queued.saturating_sub(capture_queued);
+        if lead <= MAX_RENDER_LEAD_BLOCKS || capture_qpc == 0 {
+            return 0;
+        }
+        let mut dropped = 0;
+        for _ in TARGET_RENDER_LEAD_BLOCKS..lead {
+            let Some(head) = self.pending.take().or_else(&mut pop_render) else {
+                break;
+            };
+            let qpc = head.timestamp.qpc_position_100ns;
+            let stale = capture_qpc.saturating_sub(qpc)
+                > TARGET_RENDER_LEAD_BLOCKS as u64 * REFERENCE_FRAME_TICKS;
+            let ahead = qpc.saturating_sub(capture_qpc)
+                > (capture_queued + MAX_RENDER_LEAD_BLOCKS) as u64 * REFERENCE_FRAME_TICKS;
+            if !stale && !ahead {
+                self.pending = Some(head);
+                break;
+            }
+            self.consecutive_successors = 0;
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn prepare_next(
+        &mut self,
+        mut pop_render: impl FnMut() -> Option<RenderFrame>,
+        capture_qpc_100ns: u64,
+        output: &mut [f32; DSP_SAMPLES_PER_FRAME * MAX_RENDER_CHANNELS],
+        render_underruns: &mut u64,
+        render_late_frames_dropped: &mut u64,
+    ) -> RenderReferenceStep {
+        if self.capture_complete {
+            return RenderReferenceStep::Complete;
+        }
+        loop {
+            let Some(render) = self.pending.take().or_else(&mut pop_render) else {
+                self.capture_complete = true;
+                if !self.capture_has_reference {
+                    self.consecutive_successors = 0;
+                    // A previously submitted frame can still cover the current capture start.
+                    // Only elapsed, uncovered slots may expire a returning reference.
+                    let covered = self.latest_reference_qpc_100ns.is_some_and(|latest| {
+                        capture_qpc_100ns != 0
+                            && capture_qpc_100ns > self.paired_capture_qpc_100ns
+                            && capture_qpc_100ns < latest.saturating_add(REFERENCE_FRAME_TICKS)
+                    });
+                    if !covered {
+                        *render_underruns = render_underruns.saturating_add(1);
+                        self.unavailable_reference_slots =
+                            self.unavailable_reference_slots.saturating_add(1);
+                    }
+                }
+                // An empty queue does not establish silence on the endpoint. Device-provided
+                // silent frames advance idle audio; absent frames leave the capture unreferenced.
+                return RenderReferenceStep::Complete;
+            };
+            let reference_qpc = render.timestamp.qpc_position_100ns;
+            // The normalized timelines advance in exact 10 ms steps. A future frame can
+            // maintain an established lead only while both clocks advance together.
+            let timelines_continuous = self.unavailable_reference_slots == 0
+                && self.paired_capture_qpc_100ns != 0
+                && capture_qpc_100ns.checked_sub(self.paired_capture_qpc_100ns)
+                    == Some(REFERENCE_FRAME_TICKS)
+                && self.latest_reference_qpc_100ns.is_some_and(|previous| {
+                    reference_qpc.checked_sub(previous) == Some(REFERENCE_FRAME_TICKS)
+                });
+            if !timelines_continuous {
+                self.consecutive_successors = 0;
+                if render_is_after_capture(reference_qpc, capture_qpc_100ns) {
+                    self.pending = Some(render);
+                    self.capture_complete = true;
+                    return RenderReferenceStep::Complete;
+                }
+            }
+            let missed_reference_deadline = self.latest_reference_qpc_100ns.and_then(|previous| {
+                (self.unavailable_reference_slots > 0 && reference_qpc > previous).then(|| {
+                    previous.saturating_add(
+                        self.unavailable_reference_slots
+                            .saturating_mul(REFERENCE_FRAME_TICKS),
+                    )
+                })
+            });
+            if reference_qpc != 0
+                && missed_reference_deadline.is_some_and(|deadline| reference_qpc <= deadline)
+            {
+                // Use a newer eligible reference when it replaces an expired slot. If delivery
+                // stays late, keep the available frame so recovery never starves the AEC.
+                if let Some(next) = pop_render() {
+                    let next_is_ready = !render_is_after_capture(
+                        next.timestamp.qpc_position_100ns,
+                        capture_qpc_100ns,
+                    );
+                    self.pending = Some(next);
+                    if next_is_ready {
+                        *render_late_frames_dropped = render_late_frames_dropped.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            let render = if timelines_continuous {
+                self.select_queued_reference(render, capture_qpc_100ns, &mut pop_render)
+            } else {
+                render
+            };
+            let reference_qpc = render.timestamp.qpc_position_100ns;
+            self.capture_has_reference = true;
+            self.latest_reference_qpc_100ns = (reference_qpc != 0).then_some(reference_qpc);
+            self.paired_capture_qpc_100ns = capture_qpc_100ns;
+            self.unavailable_reference_slots = 0;
+            interleave_render(&render, output);
+            return RenderReferenceStep::Ready(reference_qpc);
+        }
+    }
+
+    fn select_queued_reference(
+        &mut self,
+        current: RenderFrame,
+        capture_qpc: u64,
+        pop_render: &mut impl FnMut() -> Option<RenderFrame>,
+    ) -> RenderFrame {
+        let current_qpc = current.timestamp.qpc_position_100ns;
+        let successor_qpc = current_qpc.saturating_add(REFERENCE_FRAME_TICKS);
+        if successor_qpc <= capture_qpc || successor_qpc - capture_qpc > MAX_REFERENCE_LEAD_TICKS {
+            self.consecutive_successors = 0;
+            return current;
+        }
+        let Some(next) = pop_render() else {
+            self.consecutive_successors = 0;
+            self.capture_complete = true;
+            return current;
+        };
+        if next.timestamp.qpc_position_100ns.checked_sub(current_qpc) == Some(REFERENCE_FRAME_TICKS)
+        {
+            self.capture_complete = true;
+            self.consecutive_successors += 1;
+            if self.consecutive_successors == STABLE_SUCCESSOR_FRAMES {
+                // Replace one slot at the transition. Submitting both frames advances
+                // AEC3's internal delay line along with the reference audio.
+                self.consecutive_successors = 0;
+                return next;
+            }
+        } else {
+            self.consecutive_successors = 0;
+        }
+        self.pending = Some(next);
+        current
+    }
+}
+
+fn render_is_after_capture(render_qpc_100ns: u64, capture_qpc_100ns: u64) -> bool {
+    render_qpc_100ns != 0 && capture_qpc_100ns != 0 && render_qpc_100ns > capture_qpc_100ns
 }
 
 fn interleave_render(
@@ -2529,8 +2777,12 @@ impl StatusWindow {
         true
     }
 
-    fn take_render_peak(&mut self) -> Option<f32> {
-        self.render_peak_dbfs.take()
+    fn publish_render_metrics(&mut self, metrics: &mut EngineMetrics) {
+        metrics.render_peak_dbfs = self.render_peak_dbfs.take();
+        if metrics.render_peak_dbfs.is_none() {
+            // The estimator retains its last delay for AEC. No pair was measured in this window.
+            metrics.host_delay_raw_skew_ms = None;
+        }
     }
 
     fn take_input_peak(&mut self) -> Option<f32> {
@@ -2646,6 +2898,8 @@ fn apply_device_metrics(
     );
     metrics.render_drift_ppm = source.render_drift_ppm();
     metrics.capture_drift_ppm = source.capture_drift_ppm();
+    metrics.render_normalized_time_error_ms = source.render_time_error_ms();
+    metrics.capture_normalized_time_error_ms = source.capture_time_error_ms();
     let render_backlog_blocks = window.take_render_backlog_blocks();
     let capture_backlog_blocks = window.take_backlog_blocks();
     metrics.render_queue_blocks = u32::try_from(render_backlog_blocks).unwrap_or(u32::MAX);
@@ -2725,12 +2979,12 @@ fn clear_aec_metrics(metrics: &mut EngineMetrics) {
     metrics.aec_echo_return_loss_enhancement_db = None;
     metrics.aec_residual_echo_likelihood = None;
     metrics.aec_attenuation_db = None;
-    metrics.render_peak_dbfs = None;
-    metrics.aec_output_peak_dbfs = None;
 }
 
 fn clear_dsp_metrics(metrics: &mut EngineMetrics) {
     clear_aec_metrics(metrics);
+    metrics.render_peak_dbfs = None;
+    metrics.aec_output_peak_dbfs = None;
     metrics.host_delay_ms = None;
     metrics.host_delay_raw_skew_ms = None;
     metrics.host_delay_jitter_ms = None;
@@ -2738,6 +2992,8 @@ fn clear_dsp_metrics(metrics: &mut EngineMetrics) {
     metrics.vad_probability = None;
     metrics.speech_vad_active = None;
     metrics.vad_gate_open = None;
+    metrics.vad_gate_decision = None;
+    metrics.vad_gate_last_opening = None;
     metrics.echo_guard_active = None;
 }
 
@@ -3103,6 +3359,25 @@ mod tests {
     }
 
     #[test]
+    fn render_window_distinguishes_silence_from_an_unmeasured_pair() {
+        let mut window = StatusWindow::new(Instant::now());
+        let mut metrics = EngineMetrics {
+            host_delay_raw_skew_ms: Some(-1.9076),
+            aec_output_peak_dbfs: Some(-30.0),
+            ..EngineMetrics::default()
+        };
+        window.observe_render_peak(peak_dbfs(&[0.0; DSP_SAMPLES_PER_FRAME]));
+        window.publish_render_metrics(&mut metrics);
+        clear_aec_metrics(&mut metrics);
+        assert_eq!(metrics.render_peak_dbfs, Some(-120.0));
+        assert_eq!(metrics.aec_output_peak_dbfs, Some(-30.0));
+        assert_eq!(metrics.host_delay_raw_skew_ms, Some(-1.9076));
+        window.publish_render_metrics(&mut metrics);
+        assert_eq!(metrics.render_peak_dbfs, None);
+        assert_eq!(metrics.host_delay_raw_skew_ms, None);
+    }
+
+    #[test]
     fn metric_baseline_accumulates_device_counters_across_sessions() {
         let mut metrics = EngineMetrics {
             capture_overflows: 7,
@@ -3112,6 +3387,8 @@ mod tests {
         let source = SourceCountersSnapshot {
             capture_overflows: 2,
             data_discontinuities: 1,
+            render_time_error_ms_bits: 1.25_f32.to_bits(),
+            capture_time_error_ms_bits: (-0.75_f32).to_bits(),
             ..SourceCountersSnapshot::default()
         };
         let output = OutputCountersSnapshot {
@@ -3142,6 +3419,8 @@ mod tests {
         assert_eq!(metrics.capture_overflows, 10);
         assert_eq!(metrics.device_discontinuities, 2);
         assert_eq!(metrics.output_underruns, 8);
+        assert_eq!(metrics.render_normalized_time_error_ms, Some(1.25));
+        assert_eq!(metrics.capture_normalized_time_error_ms, Some(-0.75));
     }
 
     #[test]
@@ -3201,6 +3480,14 @@ mod tests {
             degraded_frame_output(DegradedOutput::Silence, &raw_capture);
         assert_eq!(silence_kind, EngineOutput::Silence);
         assert_eq!(silence_samples, [0.0; DSP_SAMPLES_PER_FRAME]);
+    }
+
+    #[test]
+    fn render_pairing_keeps_future_reference_for_a_later_capture() {
+        assert!(render_is_after_capture(20_000, 10_000));
+        assert!(!render_is_after_capture(10_000, 20_000));
+        assert!(!render_is_after_capture(0, 20_000));
+        assert!(!render_is_after_capture(20_000, 0));
     }
 
     #[test]

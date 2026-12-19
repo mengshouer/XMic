@@ -64,6 +64,10 @@ ZIP, conditional MPL source archive and exact SHA256SUMS.txt. A generated
 release manifest is shared by verification and publishing. All binaries are
 unsigned. Never commit generated release binaries or personal data.
 
+Write `docs/release-notes.md` as the release body: start with a summary paragraph
+and use `##` headings for sections. The release workflow supplies the
+`XMic <version>` title separately.
+
 The checked-in WebRTC artifact is rebuilt only when changing the native DSP,
 its pinned revision or native build recipe. Use PowerShell 7 with
 `scripts/bootstrap-webrtc.ps1` and `scripts/build-webrtc.ps1`. The staged
