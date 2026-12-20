@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust
         run: rustup toolchain install
-      - uses: taiki-e/install-action@c6e5a961001f7be56eec4766ed45de261826a205
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
         with:
           tool: cargo-audit@0.22.2
       - name: Audit locked Rust dependencies before publication
