@@ -283,6 +283,8 @@ impl Default for VadGateConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct VadGateFrameMetrics {
     pub open: bool,
+    pub voice_confirmed: bool,
+    pub hold_remaining_frames: usize,
     pub final_gain: f32,
     pub minimum_gain: f32,
 }
@@ -293,8 +295,8 @@ pub struct VadGate {
     attack_coefficient: f32,
     release_coefficient: f32,
     voice_candidate_frames: usize,
-    primary_voice_seen: bool,
-    secondary_voice_seen: bool,
+    primary_evidence_age_frames: usize,
+    secondary_evidence_age_frames: usize,
     hold_remaining: usize,
     delayed_frames: VecDeque<[f32; DSP_SAMPLES_PER_FRAME]>,
     gain: f32,
@@ -334,8 +336,8 @@ impl VadGate {
             attack_coefficient: smoothing_coefficient(config.attack_ms),
             release_coefficient: smoothing_coefficient(config.release_ms),
             voice_candidate_frames: 0,
-            primary_voice_seen: false,
-            secondary_voice_seen: false,
+            primary_evidence_age_frames: config.confirmation_frames,
+            secondary_evidence_age_frames: config.confirmation_frames,
             hold_remaining: 0,
             delayed_frames,
             gain: if config.enabled { floor_gain } else { 1.0 },
@@ -381,15 +383,18 @@ impl VadGate {
         if !self.config.enabled {
             return Ok(VadGateFrameMetrics {
                 open: true,
+                voice_confirmed: false,
+                hold_remaining_frames: 0,
                 final_gain: 1.0,
                 minimum_gain: 1.0,
             });
         }
 
+        let mut voice_confirmed = false;
         let open = if veto {
             self.voice_candidate_frames = 0;
-            self.primary_voice_seen = false;
-            self.secondary_voice_seen = false;
+            self.primary_evidence_age_frames = self.config.confirmation_frames;
+            self.secondary_evidence_age_frames = self.config.confirmation_frames;
             self.hold_remaining = 0;
             false
         } else {
@@ -402,18 +407,32 @@ impl VadGate {
                     .voice_candidate_frames
                     .saturating_add(1)
                     .min(self.config.confirmation_frames);
-                self.primary_voice_seen |= primary_voice_candidate;
-                self.secondary_voice_seen |=
-                    secondary_voice_candidate || secondary_voice_active.is_none();
+                // Both detectors may confirm on different frames within the same sliding window.
+                // Old evidence expires even when the other detector stays continuously active.
+                self.primary_evidence_age_frames = if primary_voice_candidate {
+                    0
+                } else {
+                    self.primary_evidence_age_frames
+                        .saturating_add(1)
+                        .min(self.config.confirmation_frames)
+                };
+                self.secondary_evidence_age_frames =
+                    if secondary_voice_candidate || secondary_voice_active.is_none() {
+                        0
+                    } else {
+                        self.secondary_evidence_age_frames
+                            .saturating_add(1)
+                            .min(self.config.confirmation_frames)
+                    };
             } else {
                 self.voice_candidate_frames = 0;
-                self.primary_voice_seen = false;
-                self.secondary_voice_seen = false;
+                self.primary_evidence_age_frames = self.config.confirmation_frames;
+                self.secondary_evidence_age_frames = self.config.confirmation_frames;
             }
-            let voice_active = self.voice_candidate_frames >= self.config.confirmation_frames
-                && self.primary_voice_seen
-                && self.secondary_voice_seen;
-            if voice_active {
+            voice_confirmed = self.voice_candidate_frames >= self.config.confirmation_frames
+                && self.primary_evidence_age_frames < self.config.confirmation_frames
+                && self.secondary_evidence_age_frames < self.config.confirmation_frames;
+            if voice_confirmed {
                 self.hold_remaining = self.config.hold_frames;
                 true
             } else if self.hold_remaining > 0 {
@@ -445,6 +464,8 @@ impl VadGate {
         }
         Ok(VadGateFrameMetrics {
             open,
+            voice_confirmed,
+            hold_remaining_frames: self.hold_remaining,
             final_gain: self.gain,
             minimum_gain,
         })
@@ -452,8 +473,8 @@ impl VadGate {
 
     pub fn reset(&mut self) {
         self.voice_candidate_frames = 0;
-        self.primary_voice_seen = false;
-        self.secondary_voice_seen = false;
+        self.primary_evidence_age_frames = self.config.confirmation_frames;
+        self.secondary_evidence_age_frames = self.config.confirmation_frames;
         self.hold_remaining = 0;
         for frame in &mut self.delayed_frames {
             frame.fill(0.0);
@@ -756,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn secondary_vad_only_needs_to_confirm_once_during_a_candidate() {
+    fn secondary_vad_can_confirm_once_within_the_confirmation_window() {
         let mut gate = VadGate::new(VadGateConfig {
             enabled: true,
             confirmation_frames: 3,
@@ -815,6 +836,69 @@ mod tests {
                 .unwrap()
                 .open
         );
+    }
+
+    #[test]
+    fn gate_expires_each_vad_confirmation_before_refreshing_hold() {
+        for confirmation_frames in [4, 1, 100] {
+            for hold_frames in [30, 0] {
+                for primary_remains_active in [false, true] {
+                    let mut gate = VadGate::new(VadGateConfig {
+                        enabled: true,
+                        confirmation_frames,
+                        pre_roll_frames: 0,
+                        hold_frames,
+                        ..VadGateConfig::default()
+                    })
+                    .unwrap();
+                    let mut samples = [0.1; DSP_SAMPLES_PER_FRAME];
+                    for _ in 0..confirmation_frames {
+                        gate.process_frame_with_secondary_vad(0.99, Some(true), &mut samples)
+                            .unwrap();
+                    }
+                    let probability = if primary_remains_active { 0.99 } else { 0.0 };
+                    let secondary = Some(!primary_remains_active);
+                    for frame in 1..confirmation_frames + hold_frames + 100 {
+                        let metrics = gate
+                            .process_frame_with_secondary_vad(probability, secondary, &mut samples)
+                            .unwrap();
+                        assert_eq!(
+                            metrics.open,
+                            frame < confirmation_frames + hold_frames,
+                            "confirmation={confirmation_frames}, hold={hold_frames}, primary={primary_remains_active}, frame={frame}",
+                        );
+                        assert_eq!(metrics.voice_confirmed, frame < confirmation_frames);
+                        let expected_hold = if metrics.voice_confirmed {
+                            hold_frames
+                        } else {
+                            (confirmation_frames + hold_frames - 1).saturating_sub(frame)
+                        };
+                        assert_eq!(metrics.hold_remaining_frames, expected_hold);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recent_confirmation_from_both_vads_keeps_continuous_speech_open() {
+        let mut gate = VadGate::new(VadGateConfig {
+            enabled: true,
+            confirmation_frames: 4,
+            pre_roll_frames: 0,
+            hold_frames: 0,
+            ..VadGateConfig::default()
+        })
+        .unwrap();
+        let mut samples = [0.1; DSP_SAMPLES_PER_FRAME];
+        for frame in 0..200 {
+            let probability = if frame % 2 == 0 { 0.99 } else { 0.0 };
+            let secondary = Some(frame % 2 != 0);
+            let metrics = gate
+                .process_frame_with_secondary_vad(probability, secondary, &mut samples)
+                .unwrap();
+            assert_eq!(metrics.open, frame >= 3);
+        }
     }
 
     #[test]

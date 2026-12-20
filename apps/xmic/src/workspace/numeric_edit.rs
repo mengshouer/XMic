@@ -1,6 +1,8 @@
 //! ASCII decimal editing with transient native marked-text composition.
 use std::ops::Range;
 
+const MAX_FRACTIONAL_DIGITS: usize = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Composition {
     display: String,
@@ -307,6 +309,9 @@ fn valid_decimal(candidate: &str) -> bool {
     let unsigned = candidate.strip_prefix('-').unwrap_or(candidate);
     unsigned.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
         && unsigned.bytes().filter(|ch| *ch == b'.').count() <= 1
+        && unsigned
+            .split_once('.')
+            .is_none_or(|(_, fraction)| fraction.len() <= MAX_FRACTIONAL_DIGITS)
 }
 
 fn floor_char_boundary(text: &str, offset: usize) -> usize {

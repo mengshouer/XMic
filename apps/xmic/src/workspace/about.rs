@@ -90,6 +90,13 @@ fn drift(value: Option<f32>) -> String {
         .unwrap_or_else(|| "--".into())
 }
 
+fn format_normalized_time_error_ms(value: Option<f32>) -> String {
+    value
+        .filter(|n| n.is_finite())
+        .map(|n| format!("{n:+.1} ms"))
+        .unwrap_or_else(|| "--".into())
+}
+
 fn event_summary(kind: &str, delta: u64) -> String {
     let name = match kind {
         "delayReset" => "hostDelayReset",
@@ -1181,6 +1188,14 @@ impl Workspace {
                     ),
                 ),
                 (
+                    "about.debug.normalizedTimeError",
+                    format!(
+                        "{} / {}",
+                        format_normalized_time_error_ms(m.render_normalized_time_error_ms),
+                        format_normalized_time_error_ms(m.capture_normalized_time_error_ms)
+                    ),
+                ),
+                (
                     "about.debug.queueAndTimeouts",
                     format!(
                         "Q {}/{} · T {}/{}",
@@ -1191,8 +1206,9 @@ impl Workspace {
                     ),
                 ),
             ];
-            // The later .about-diagnostics-list rule overrides the earlier auto-fit rule.
+            // The final odd item spans the last row when the grid has two columns.
             let columns = if self.layout.narrow_content() { 1 } else { 2 };
+            let field_count = fields.len();
             body = body.child(
                 div()
                     .grid()
@@ -1209,7 +1225,7 @@ impl Workspace {
                             .enumerate()
                             .map(|(index, (label, value))| {
                                 let cell = self.about_diagnostic(label, value, None, false, p);
-                                if index == 7 && index % usize::from(columns) == 0 {
+                                if index + 1 == field_count && index % usize::from(columns) == 0 {
                                     cell.col_span(columns)
                                 } else {
                                     cell

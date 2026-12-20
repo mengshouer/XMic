@@ -342,10 +342,22 @@ fn processing_grouped(value: u64) -> String {
 
 fn format_numeric_value(value: f64) -> String {
     if value == 0. {
-        "0".into()
-    } else {
-        value.to_string()
+        return "0".into();
     }
+    let rounded = (value * 1_000.).round() / 1_000.;
+    if rounded == 0. {
+        return "0".into();
+    }
+    let mut text = format!("{rounded:.3}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

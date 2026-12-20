@@ -19,6 +19,9 @@ pub struct DspFrameMetrics {
     pub vad_probability: f32,
     pub speech_vad_active: Option<bool>,
     pub gate_open: bool,
+    pub gate_vad_probability: f32,
+    pub gate_voice_confirmed: bool,
+    pub gate_hold_remaining_ms: u32,
     pub residual_echo_likelihood: Option<f32>,
     pub aec_attenuation_db: Option<f32>,
     pub echo_guard_active: bool,
@@ -280,6 +283,10 @@ impl DspProcessor {
             vad_probability,
             speech_vad_active,
             gate_open: gate_metrics.open,
+            gate_vad_probability,
+            gate_voice_confirmed: gate_metrics.voice_confirmed,
+            gate_hold_remaining_ms: (gate_metrics.hold_remaining_frames * DSP_FRAME_DURATION_MS)
+                as u32,
             residual_echo_likelihood,
             aec_attenuation_db: echo_guard_metrics.attenuation_db,
             echo_guard_active: echo_guard_metrics.active,
@@ -574,7 +581,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(metrics.speech_vad_active, Some(false));
+        assert_eq!(metrics.gate_vad_probability, metrics.vad_probability);
         assert!(!metrics.gate_open);
+        assert!(!metrics.gate_voice_confirmed);
+        assert_eq!(metrics.gate_hold_remaining_ms, 0);
         assert!(!metrics.echo_guard_active);
     }
 
